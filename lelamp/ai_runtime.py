@@ -214,8 +214,8 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
         simulated = not args.enable_motion
         lighting_enabled = env_flag("LIGHTING_ENABLED")
         lighting = LightingController() if simulated else None
-        if lighting_enabled and args.mode == "ai" and not args.dry_run:
-            lighting = _initialize_lighting(lighting_factory, fallback=lighting)
+        if lighting_enabled and args.mode in ("chat", "ai") and not args.dry_run:
+            lighting = _initialize_lighting(lighting_factory or _default_lighting_factory, fallback=lighting)
         profile = MotionProfile.load(args.profile) if args.enable_motion else None
         if profile and profile.data["lamp_id"] != args.id:
             raise ValueError("Motion profile belongs to a different lamp")
@@ -274,6 +274,12 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
                              type(exc).__name__)
                 code = 1
     return code
+
+
+def _default_lighting_factory():
+    # Imported lazily so the runtime still runs without rpi-ws281x installed.
+    from .lighting.ws2812 import controller_from_env
+    return controller_from_env()
 
 
 def _initialize_lighting(factory, *, fallback):
