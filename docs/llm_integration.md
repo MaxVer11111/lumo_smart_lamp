@@ -32,7 +32,7 @@
 | LLM 兼容 | 默认 `LLM_RESPONSE_FORMAT=text`，由 prompt 请求 JSON。服务支持 JSON Mode 时可设为 `json_object`。`LLM_TOKEN_PARAMETER` 可设为 `max_tokens`、`max_completion_tokens` 或空值。服务要求省略采样温度时将 `LLM_TEMPERATURE` 设为空。客户端非流式请求，默认超时 15 秒，单轮无自动重试。 |
 | ASR | 使用相同地域和工作空间的 `DASHSCOPE_API_KEY` 和 `ASR_BASE_URL`。默认 `ASR_MODEL=qwen3-asr-flash`，保留旧版英文 ASR 参数。中文文本可用同一 LLM 入口，中文录音识别尚未验证。 |
 | TTS | 默认关闭，回复输出到终端。可通过 `TTS_ENABLED=true`、`TTS_PROVIDER=mock` 练习半双工调度。使用 `openai` provider 时填入独立的 `TTS_API_KEY`、`TTS_BASE_URL`、`TTS_MODEL`、`TTS_VOICE`，并可设置 `TTS_DEVICE`、`TTS_TIMEOUT`。OpenAI 兼容端点须返回 24 kHz 单声道 PCM16。百炼 Qwen-Audio-TTS 使用 `TTS_PROVIDER=dashscope`，`TTS_BASE_URL` 填同地域业务空间的 HTTPS `/api/v1` 基地址。项目请求 24 kHz WAV 并交给现有播放器。[Qwen-Audio-TTS HTTP API](https://help.aliyun.com/zh/model-studio/qwen-audio-tts-http-api) |
-| 灯光 | 预演使用 Mock。实体模式只有 `LIGHTING_ENABLED=true` 且通过集成工厂提供经验证的控制器才可用。当前标准 CLI 没有实体 LED 后端。 |
+| 灯光 | 预演使用 Mock。实体模式需 `LIGHTING_ENABLED=true` 并在树莓派上以 root 运行；内置 `lelamp/lighting/ws2812.py` 驱动 64 灯 WS2812B 8x8 点阵。也可通过集成工厂注入其他经验证的控制器。 |
 
 ## 运行
 
@@ -62,6 +62,60 @@ uv run -m lelamp.demo ai --enable-motion \
 ### 百炼 ASR 返回 HTTP 400
 
 运行 `uv run -m lelamp.demo voice --dry-run --device 0`，按回车说一句英文，单独复现 ASR 请求。程序会显示百炼返回的错误码、Request ID 和经过脱敏的错误说明（服务返回这些字段时）。若显示模型或端点不匹配，在百炼控制台打开该模型的 API 调用示例，对照 `ASR_MODEL`、`ASR_BASE_URL` 以及同业务空间的 Model Studio API Key。北京业务空间的 SDK Base URL 以 `/compatible-mode/v1` 结尾，由 SDK 追加 `/chat/completions`。[百炼 ASR API](https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference) · [百炼错误码](https://help.aliyun.com/zh/model-studio/error-code/)
+
+## 实体 LED：64 灯 WS2812B 8x8 点阵
+
+LUMO 演示灯使用 64 颗 WS2812B 组成的 8x8 柔性点阵。底层由 `rpi-ws281x`
+通过 DMA/PWM 驱动，必须运行在树莓派上并以 root 执行；其他机器上会自动退回模拟灯光。
+
+先把数据线接到 GPIO12（PWM0），共地，并使用独立 5 V 电源（建议至少 5 A）。64 颗
+全白理论峰值约 3.8 A，默认 `LED_MAX_BRIGHTNESS=128` 时约 1.6 A；不要从树莓派
+5 V 引脚取电，首次测试建议把上限调得更低。3.3 V 数据线驱动 5 V 灯带可能不稳定，必要时加
+74AHCT125 电平平移和 330–470 Ω 串联电阻，电源端并 1000 µF 电容。
+
+`rpi-ws281x` 会占用 PWM/DMA，树莓派板载 3.5 mm 模拟音频会失效；本项目使用 USB
+声卡时不受影响。Pi 5 的 GPIO/DMA 结构与 Pi 4 不同，需确认所用 `rpi-ws281x` 版本
+支持，或改用 SPI 驱动。仓库默认按 Pi 4 + GPIO12 配置。
+
+先用独立命令验证开关，不启动语音链路：
+
+```bash
+uv sync --extra hardware
+sudo uv run --extra hardware -m lelamp.lighting.ws2812 --on
+sudo uv run --extra hardware -m lelamp.lighting.ws2812 --off
+sudo uv run --extra hardware -m lelamp.lighting.ws2812 --brightness 30
+```
+
+LED 在进程退出后保持最后一帧，因此 `--on` 会保持点亮，`--off` 会保持熄灭。
+
+也可以跑一个自动闪烁测试，默认亮 2 秒、灭 1 秒、重复 3 次，最后保持熄灭：
+
+```bash
+sudo uv run --extra hardware -m lelamp.test.test_led_onoff
+sudo uv run --extra hardware -m lelamp.test.test_led_onoff --brightness 20 --cycles 5
+
+# 在普通电脑上只验证流程，不导入硬件驱动
+uv run -m lelamp.test.test_led_onoff --dry-run
+```
+
+确认接线和亮度后，在 `.env` 中设置 `LIGHTING_ENABLED=true`，再运行：
+
+```bash
+sudo uv run -m lelamp.demo ai --device 2
+```
+
+如果只想验证“大模型 → 本地校验 → LED”这条链路，可以先用文字模式，不需要麦克风：
+
+```bash
+sudo uv run -m lelamp.demo chat
+```
+
+输入 “turn on the light”“turn it off”“set brightness to 30” 等，模型返回的
+`turn_on`、`turn_off`、`set_brightness`、`increase_brightness`、
+`decrease_brightness`、`reading_mode` 和 `night_mode` 都会作用到该点阵。`turn_off`
+保留设定亮度，下次 `turn_on` 恢复。`LED_COUNT`、`LED_PIN`、`LED_COLOR` 等可在
+`.env` 中覆盖，也可以给 `lelamp.lighting.ws2812.main` 传 `--count` 和 `--pin`。
+之后要画二维图案时，需要先确认 8x8 点阵的接线顺序（逐行还是蛇形）；开关和纯色不需要。
 
 ## 本机动作授权
 
@@ -142,4 +196,4 @@ uv run -m lelamp.intelligence.evaluate --live --verbose
 
 评估报告给出意图准确率（目标 90%）、动作选择准确率、JSON 协议有效率、无动作样例的误触发率、平均 LLM 耗时和平均端到端耗时。动作按允许的动作集合和指定参数比对。端到端从构建交互计时到 Mock 行为完成，适用于文本链路。误触发率统计模型向无动作样例提出动作的比例，包括被能力校验阻止的可解析事件。API 错误在准确率和有效率中计为失败。真实模型意图准确率、百炼端到端现场语音、真实 TTS 发音和实体 LED 或动作安全均待验证。
 
-已实现的扩展接口可注入兼容语音合成客户端或提供可取消的 `speak()`。灯光可经 `lighting_factory` 初始化带验证输出回调的控制器，模式亮度和渐变时长在本地构造参数配置。先完成输出范围、故障和设备关闭验证，再把后端装入具体机器的运行入口。
+已实现的扩展接口可注入兼容语音合成客户端或提供可取消的 `speak()`。灯光可经 `lighting_factory` 初始化带验证输出回调的控制器，模式亮度和渐变时长在本地构造参数配置。内置的 `Ws2812Output` 把控制器的 0–100 亮度映射为点阵颜色，已通过模拟灯带单元测试；实体输出范围、掉电行为和长时间点亮仍需在目标灯体上验证。

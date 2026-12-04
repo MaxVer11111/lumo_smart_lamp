@@ -50,7 +50,7 @@ Demo rules:
             idle_recording="idle"
         )
         self.rgb_service = RGBService(
-            led_count=40,
+            led_count=64,  # LUMO 8x8 WS2812B matrix
             led_pin=12,
             led_freq_hz=800000,
             led_dma=10,
@@ -165,7 +165,7 @@ Demo rules:
         storytelling through color sequences, or when you want to be extra animated and playful.
         Great for dramatic moments, celebrations, or when demonstrating concepts with visual flair!
 
-        You have to put in 40 colors. It's a 8x5 Grid in a one dim array. (8,5)
+        You have to put in 64 colors. It's a 8x8 Grid in a one dim array. (8,8)
 
         Args:
             colors: List of RGB color tuples creating the pattern from base to top of lamp.
