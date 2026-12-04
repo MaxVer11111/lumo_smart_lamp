@@ -252,6 +252,26 @@ Note: Boot time might vary with each run and extended usage (>1 hour) can burn t
 
 Sample apps to test LeLamp's capabilities.
 
+### LUMO LLM Demo
+
+Configure the independent LLM and Bailian ASR settings in `.env` using
+[`.env.example`](.env.example). Run from the repository root.
+
+```bash
+uv run -m lelamp.demo chat --dry-run
+uv run -m lelamp.demo ai --dry-run --device 0
+uv run --extra vad -m lelamp.demo ai --dry-run --device 0 \
+  --vad --streaming-asr --streaming-tts
+```
+
+Each turn sends the current input and available capabilities to an
+OpenAI-compatible model. The demo validates and schedules its response locally.
+See the [LLM integration guide](docs/llm_integration.md) for
+physical motion authorization, local stop controls, TTS, and live model evaluation.
+The [low-latency guide](docs/low_latency_optimization.md) covers voice endpointing,
+streaming settings, and device reuse. The [benchmark guide](docs/performance_benchmark.md)
+includes A/B commands, timing definitions, and measured trajectory preparation results.
+
 ### LiveKit Voice Agent
 
 To run a conversational agent on LeLamp, create a .env file with the following content in the root of this directory in your Raspberry Pi.
