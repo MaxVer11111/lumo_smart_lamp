@@ -1,6 +1,47 @@
-# LUMO V1.1 性能基准
+# LUMO 性能基准
 
-## 已测结果
+## V2 软件链路对照
+
+2026-12-04，使用模拟采集、ASR、动作与音频执行器，每组运行 30 轮同一语音请求。模拟批量模型在第 120 ms 返回。模拟流式模型分别在第 15、40 和 120 ms 发出完整决策、首段语音和尾段。时间从模拟的用户末音计算。下表每个延迟单元格依次列出 P50、P95 和平均值，单位为 ms。
+
+| 配置 | 轮数／失败 | 首个模拟动作指令 | 首个模拟音频输出 |
+| --- | ---: | ---: | ---: |
+| 批量 JSON | 30／0 | 121.07 / 122.94 / 121.49 | 121.11 / 123.21 / 121.58 |
+| C 流式接收，完整返回后调度 | 30／0 | 123.35 / 126.25 / 123.66 | 123.39 / 125.97 / 123.71 |
+| D 动作先行，整段合成 | 30／0 | 17.01 / 18.49 / 17.33 | 124.98 / 126.74 / 124.94 |
+| E 动作先行，分段合成 | 30／0 | 16.91 / 18.40 / 17.12 | 42.84 / 44.88 / 43.15 |
+
+模拟结果验证调度顺序和阶段重叠。仓库工作区的历史 `perf-*.jsonl` 共 13 条记录，各文件 1–6 条，无法作为 V2 同条件实机对比的基线。本次无可用录音和播放设备，云端模型协议成功率、实体首动、真实首音和 40% 改善目标仍待现场验收。
+
+## V2 实机 A/B 配置
+
+使用相同麦克风、模型、音色、网络和语料，每组至少 30 次有效交互并保留失败记录。B–F 使用相同的 VAD、实时 ASR、实时 TTS 和音频复用配置。先关闭 ASR 提前释放与会话历史，单独评估 LLM、决策和 TTS 变化。最后一轮语音播放完成后退出。示例设备编号为 `2`。
+
+```bash
+export ASR_EARLY_FINAL_ENABLED=false LLM_HISTORY_TURNS=0
+uv run -m lelamp.demo ai --dry-run --device 2 \
+  --no-vad --no-streaming-asr --no-streaming-tts --no-reuse-audio \
+  --no-streaming-llm --no-fast-path --no-reflex \
+  --benchmark --benchmark-label v2-A --benchmark-output perf-v2-a.jsonl
+
+v2_common=(--dry-run --device 2 --vad --streaming-asr --streaming-tts --reuse-audio --benchmark)
+uv run --extra vad -m lelamp.demo ai "${v2_common[@]}" --no-streaming-llm --no-fast-path --no-reflex \
+  --benchmark-label v2-B --benchmark-output perf-v2-b.jsonl
+uv run --extra vad -m lelamp.demo ai "${v2_common[@]}" --streaming-llm --no-action-first --no-fast-path --no-reflex \
+  --benchmark-label v2-C --benchmark-output perf-v2-c.jsonl
+uv run --extra vad -m lelamp.demo ai "${v2_common[@]}" --streaming-llm --action-first --no-incremental-tts --no-fast-path --no-reflex \
+  --benchmark-label v2-D --benchmark-output perf-v2-d.jsonl
+uv run --extra vad -m lelamp.demo ai "${v2_common[@]}" --streaming-llm --action-first --incremental-tts --no-fast-path --no-reflex \
+  --benchmark-label v2-E --benchmark-output perf-v2-e.jsonl
+uv run --extra vad -m lelamp.demo ai "${v2_common[@]}" --streaming-llm --action-first --incremental-tts --fast-path --reflex \
+  --benchmark-label v2-F --benchmark-output perf-v2-f.jsonl
+
+uv run -m lelamp.behavior.performance --baseline v2-A perf-v2-{a,b,c,d,e,f}.jsonl
+```
+
+对于需要实际运动的实验，按实机授权流程替换 `--dry-run`。用现场录音或视频记录实际首音和首动。软件另记 ASR 最终转写至移交、LLM TTFT、请求至完整决策、动作校验、取消至各通道退出，以及终端监听和思考反馈的延迟。旧的 `dispatch_latency_ms` 以 LLM 完成为起点，在动作先行模式请查看 `decision_dispatch_latency_ms`。终端反馈采用独立计时字段。
+
+## V1.1 已测结果
 
 ARM64 工作区使用同一个本机配置和相同的 12 个内置 CSV，每个配置对每个文件测 30 次。两组交替测量，起始位姿为配置的中立位。两组都读取并校验文件字节，重新生成衔接轨迹并验证结果一致。优化组使用预热的内存缓存。结果只覆盖软件轨迹准备，不含关节状态读取和实体运动。
 
@@ -13,7 +54,7 @@ ARM64 工作区使用同一个本机配置和相同的 12 个内置 CSV，每个
 
 工作区未枚举到音频设备，未启用真实语音云测或实体运动。录音、ASR、LLM、TTS、语音首响与灯体首动的现场对比均待实测。71 项自动化测试通过。实时 ASR 另通过本机回环 WebSocket 模拟服务，ARM64 原生 WebRTC VAD 通过静音 PCM 冒烟测试。40% 首响改善仍是现场工程目标。
 
-## A/B 测试
+## V1.1 A/B 测试
 
 配置真实 ASR 和 TTS 后，由开发者主动运行以下命令来测量云端调用。所有组使用同一 LLM 配置、同一设备、同一网络及相同的语料。A 是当前代码的非流式对照组，保留公共的观测与调度改进。A–C 使用同一非流式 TTS。D 和 E 使用同一流式音色和模型。尽可能采用两种 TTS 模式都支持的音色，并记录可用音色的差异。
 

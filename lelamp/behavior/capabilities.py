@@ -4,11 +4,13 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass
 
-from ..demo_recordings import AI_MOTION_DIR, VOICE_RECORDINGS, available_recordings, recording_trajectory
+from ..demo_recordings import (
+    AI_MOTION_DIR, VOICE_RECORDINGS, available_recordings, load_preview_motions, recording_trajectory,
+)
 from ..intelligence.schemas import LIGHT_OPERATIONS
 
 MOTION_DESCRIPTIONS = {
-    "nod": "Nod to acknowledge, agree or say thanks.",
+    "nod": "Nod the head, acknowledge, or express thanks.",
     "headshake": "Shake the head.",
     "curious": "Express curiosity or interest.",
     "excited": "Express excitement or celebrate good news.",
@@ -17,15 +19,19 @@ MOTION_DESCRIPTIONS = {
     "scanning": "Play a preset look-around gesture without sensing or tracking anyone.",
     "shock": "Express surprise.",
     "shy": "Express shyness.",
-    "wake_up": "Play a wake-up gesture on request.",
-    "idle": "Play the preset idle recording once on request.",
+    "wake_up": "Play a wake-up gesture.",
+    "idle": "Play the preset idle gesture once.",
     "turn_left": "Turn left using a locally authored and calibrated recording.",
     "turn_right": "Turn right using a locally authored and calibrated recording.",
     "raise_arm": "Raise the lamp arm using a locally authored and calibrated recording.",
     "lower_head": "Lower the lamp head using a locally authored and calibrated recording.",
+    "greeting": "Greet the user or say hello.",
+    "empathy": "Express sympathy, comfort, or reassurance.",
+    "thinking": "Show that LUMO is pondering a question or working through a problem.",
+    "agreement": "Express agreement with a statement or proposal.",
+    "curiosity": "Express curiosity or interest.",
+    "shake": "Shake the head.",
 }
-EXPLICIT_ONLY = {"headshake", "scanning", "wake_up", "idle", "turn_left", "turn_right",
-                 "raise_arm", "lower_head"}
 
 
 def profile_fingerprint(profile):
@@ -57,6 +63,13 @@ class CapabilityRegistry:
         self.simulated = simulated
         self.lighting = lighting
         self.tts_mode = tts_mode
+        if simulated:
+            self.motions = {
+                name: MotionCapability(name, MOTION_DESCRIPTIONS.get(name, name), entry["file"],
+                                       True, False, True)
+                for name, entry in load_preview_motions().items()
+            }
+            return
         recordings = set(available_recordings(AI_MOTION_DIR))
         approvals = self.motion_approvals(profile) if motion else {}
         self.motions = {}
@@ -65,10 +78,9 @@ class CapabilityRegistry:
             filename = recording + ".csv"
             exists = recording in recordings
             approval = approvals.get(name)
-            autonomous = name not in EXPLICIT_ONLY
+            autonomous = False
             if approval:
-                digest, max_scale, allow_autonomous = approval
-                autonomous = autonomous and allow_autonomous
+                digest, max_scale, autonomous = approval
                 if not exists:
                     raise ValueError(f"Recording for {name} differs from the locally verified file")
                 if scale > max_scale:
@@ -76,7 +88,7 @@ class CapabilityRegistry:
                 recording_trajectory(profile, profile.neutral, recording, scale, expected_sha256=digest,
                                      recordings_dir=AI_MOTION_DIR, cache=recording_cache)
             self.motions[name] = MotionCapability(
-                name, description, filename, exists and (simulated or bool(approval)),
+                name, description, filename, exists and bool(approval),
                 bool(approval), autonomous, recording_sha256=approval[0] if approval else None)
         if motion and not approvals:
             raise ValueError("Profile requires at least one locally verified ai_motion action")

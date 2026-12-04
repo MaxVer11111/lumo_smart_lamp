@@ -68,6 +68,7 @@ class BehaviorManager:
         self._queue_size = queue_size
         self._latest = None
         self._used = True
+        self._speech_allowed = False
         self._closed = self._stopped = self._listening = False
         self._runtime = "IDLE"
         self._workers = []
@@ -81,14 +82,20 @@ class BehaviorManager:
             self.close()
             raise
 
-    def begin_interaction(self):
+    def begin_interaction(self, *, preempt=False):
+        dropped = []
         with self._condition:
             if self._latest is not None:
-                self._latest.cancel.set()
+                if preempt:
+                    dropped = self._cancel_interaction_locked(self._latest)
+                else:
+                    self._latest.cancel.set()
             ticket = Interaction(uuid.uuid4().hex[:12], self._clock() + self._ttl)
             self._latest = ticket if not self._stopped and not self._closed else None
             self._used = False
-            return ticket
+            self._speech_allowed = False
+        self._finish_dropped(dropped)
+        return ticket
 
     def capabilities_ready(self):
         with self._condition:
@@ -114,9 +121,10 @@ class BehaviorManager:
             return "STOPPED"
         return active if lane in self._active else "IDLE"
 
-    def set_runtime(self, state):
+    def set_runtime(self, state, *, ticket=None):
         with self._condition:
-            self._runtime = state
+            if ticket is None or ticket is self._latest:
+                self._runtime = state
 
     @contextmanager
     def recording(self):
@@ -133,9 +141,16 @@ class BehaviorManager:
                     self._listening = False
                     self._condition.notify_all()
 
-    def _accepts(self, ticket):
+    def _is_current(self, ticket):
         return (not self._closed and not self._stopped and ticket is self._latest
-                and not self._used and not ticket.cancel.is_set() and self._clock() < ticket.expires)
+                and not ticket.cancel.is_set() and self._clock() < ticket.expires)
+
+    def is_current(self, ticket):
+        with self._condition:
+            return self._is_current(ticket)
+
+    def _accepts(self, ticket):
+        return not self._used and self._is_current(ticket)
 
     def accepts(self, ticket):
         with self._condition:
@@ -147,14 +162,20 @@ class BehaviorManager:
                 self._used = True
                 ticket.cancel.set()
 
-    def submit(self, ticket, jobs, *, stop=False):
+    def submit(self, ticket, jobs, *, stop=False, continuation=False):
         dropped = []
         with self._condition:
             if self._closed or self._stopped:
                 return DispatchResult("rejected", "Local stop is active")
-            if not self._accepts(ticket):
-                return DispatchResult("rejected", "Interaction is stale, expired or already dispatched")
-            self._used = True
+            if continuation:
+                if (not self._is_current(ticket) or not self._speech_allowed or stop
+                        or len(jobs) != 1 or jobs[0].lane != "audio" or jobs[0].ticket is not ticket):
+                    return DispatchResult("rejected", "Interaction cannot accept streaming speech")
+                self._speech_allowed = False
+            else:
+                if not self._accepts(ticket):
+                    return DispatchResult("rejected", "Interaction is stale, expired or already dispatched")
+                self._used = True
             if stop:
                 ticket.trace.mark("dispatched")
                 dropped = self._stop_locked()
@@ -186,6 +207,8 @@ class BehaviorManager:
                         if active.priority > job.priority or (
                                 job.lane == "audio" and self._supersedes(job, active)):
                             self._cancel_active(active)
+                if not continuation:
+                    self._speech_allowed = not any(job.lane == "audio" for job in jobs)
                 self._condition.notify_all()
                 result = DispatchResult("accepted" if accepted else "success",
                                         jobs=tuple(job.result for job in accepted))
@@ -215,14 +238,40 @@ class BehaviorManager:
 
     def _stop_locked(self):
         if self._latest is not None:
-            self._latest.cancel.set()
+            self._mark_cancelled(self._latest)
         self._latest = None
         self._used = True
+        self._speech_allowed = False
         for active in self._active.values():
+            self._mark_cancelled(active.ticket)
             self._cancel_active(active)
         dropped = [job for queue in self._pending.values() for job in queue]
         for queue in self._pending.values():
             queue.clear()
+        for job in dropped:
+            self._mark_cancelled(job.ticket)
+        self._condition.notify_all()
+        return dropped
+
+    def cancel_interaction(self, ticket):
+        with self._condition:
+            dropped = self._cancel_interaction_locked(ticket)
+        self._finish_dropped(dropped)
+
+    @staticmethod
+    def _mark_cancelled(ticket):
+        ticket.trace.mark("cancel_requested")
+        ticket.cancel.set()
+
+    def _cancel_interaction_locked(self, ticket):
+        self._mark_cancelled(ticket)
+        dropped = []
+        for lane, queue in self._pending.items():
+            dropped.extend(job for job in queue if job.ticket is ticket)
+            self._pending[lane] = deque(job for job in queue if job.ticket is not ticket)
+            active = self._active.get(lane)
+            if active and active.ticket is ticket:
+                self._cancel_active(active)
         self._condition.notify_all()
         return dropped
 
@@ -242,6 +291,8 @@ class BehaviorManager:
     @staticmethod
     def _finish(job, status, detail=""):
         job.ticket.trace.mark(f"{_trace_lane(job.lane)}_finished")
+        if status == "cancelled":
+            job.ticket.trace.mark(f"{_trace_lane(job.lane)}_cancelled")
         logger.info("interaction=%s %s=%s priority=%s status=%s %s", job.ticket.id, job.lane,
                     job.label, job.priority.name, status, detail)
         try:

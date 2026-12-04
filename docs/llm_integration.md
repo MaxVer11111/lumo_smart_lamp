@@ -1,24 +1,23 @@
-# LUMO LLM Integration V1.0
+# LUMO Runtime V2.0 · LLM Integration
 
 ## 架构与代码位置
 
 现有的 `main.py` 和 `smooth_animation.py` 通过 LiveKit Realtime Agent 使用舵机和 RGB 服务。独立演示 `lelamp.demo voice` 使用 `record_audio()` 采集 16 kHz 单声道 PCM16 WAV，交由 `BailianASR` 转写，再用 `match_command()` 匹配有限的英文口令。舵机控制由 follower、`MotionProfile`、`DemoPlayer` 和 CSV 轨迹适配模块提供。
 
-新版 `chat` 和 `ai` 走独立的 LLM 路径。文本或 ASR 返回的有效转写作为唯一用户消息进入 Chat Completions。系统消息包含人格提示、当前可用能力和必要状态，例如灯光设定亮度。每次请求都重新构建两条消息。模型只返回高层行为，底层执行先经过本地验证。
+新版 `chat` 和 `ai` 走独立的 LLM 路径。文本或 ASR 的最终转写进入本地意图路由。复杂输入通过 Chat Completions 处理，系统消息注入人格、当前能力和硬件状态。启用会话历史时，模型也会收到最近完成的话轮。模型只返回高层行为，底层执行先经过本地验证。
 
 ```text
-键盘 / 麦克风 → BailianASR（仅语音）→ LLMClient → Behavior Event JSON
-                                                       ↓
-                                                CommandDispatcher
-                                                       ↓
-                                                BehaviorManager
-                                     ┌─────────────────┼─────────────────┐
-                                     ↓                 ↓                 ↓
-                               DemoPlayer        LightingController      TTS
+键盘 / 麦克风 → 最终转写（语音）→ Session → 意图路由
+                                           ├─ 本地指令 ──────────┐
+                                           └─ LLM SSE → NDJSON ──┤
+                                                                ↓
+                                          决策 → CommandDispatcher → 动作 / 灯光
+                                          语音 → 有界分段缓冲 → TTS → 播放
 ```
 
 - `lelamp/intelligence/` 包含 [System Prompt](../lelamp/intelligence/system_prompt.md)、模型客户端、严格事件协议和评估工具。
 - `lelamp/behavior/` 包含能力目录、调度器、分发器和现有回放层的适配。
+- `lelamp/runtime/` 管理话轮、对话上下文、取消及流式分发。
 - `lelamp/audio/`、`lelamp/lighting/` 和 `lelamp/ai_runtime.py` 分别提供语音合成、灯光接口及完整交互入口。
 - 演示模块、文档和测试分别位于 `lelamp/`、`docs/` 和 `tests/`。以下命令从仓库根目录执行。
 
@@ -29,7 +28,7 @@
 | 服务 | 设置 |
 | --- | --- |
 | LLM | `LLM_ENABLED=true`，填写 `LLM_BASE_URL`、`LLM_API_KEY` 和 `LLM_MODEL`。可选择 OpenAI、DeepSeek、Qwen、Ollama 或其他兼容端点。使用服务提供的 Chat Completions 基地址和模型 ID。对无需鉴权的本地端点可用占位值，例如 `LLM_API_KEY=local`。 |
-| LLM 兼容 | 默认 `LLM_RESPONSE_FORMAT=text`，由 prompt 请求 JSON。服务支持 JSON Mode 时可设为 `json_object`。`LLM_TOKEN_PARAMETER` 可设为 `max_tokens`、`max_completion_tokens` 或空值。服务要求省略采样温度时将 `LLM_TEMPERATURE` 设为空。客户端非流式请求，默认超时 15 秒，单轮无自动重试。 |
+| LLM 兼容 | 非流式模式支持 `LLM_RESPONSE_FORMAT=text` 或 `json_object`。流式 NDJSON 使用文本模式。`LLM_TOKEN_PARAMETER` 可设为 `max_tokens`、`max_completion_tokens` 或空值。将 `LLM_TEMPERATURE` 设为空可省略采样温度。整轮模型流超时默认 15 秒，单轮无自动重试。 |
 | ASR | 使用相同地域和工作空间的 `DASHSCOPE_API_KEY` 和 `ASR_BASE_URL`。默认 `ASR_MODEL=qwen3-asr-flash`，保留旧版英文 ASR 参数。中文文本可用同一 LLM 入口，中文录音识别尚未验证。 |
 | TTS | 默认关闭，回复输出到终端。可通过 `TTS_ENABLED=true`、`TTS_PROVIDER=mock` 练习半双工调度。使用 `openai` provider 时填入独立的 `TTS_API_KEY`、`TTS_BASE_URL`、`TTS_MODEL`、`TTS_VOICE`，并可设置 `TTS_DEVICE`、`TTS_TIMEOUT`。OpenAI 兼容端点须返回 24 kHz 单声道 PCM16。百炼 Qwen-Audio-TTS 使用 `TTS_PROVIDER=dashscope`，`TTS_BASE_URL` 填同地域业务空间的 HTTPS `/api/v1` 基地址。项目请求 24 kHz WAV 并交给现有播放器。[Qwen-Audio-TTS HTTP API](https://help.aliyun.com/zh/model-studio/qwen-audio-tts-http-api) |
 | 灯光 | 预演使用 Mock。实体模式只有 `LIGHTING_ENABLED=true` 且通过集成工厂提供经验证的控制器才可用。当前标准 CLI 没有实体 LED 后端。 |
@@ -40,9 +39,35 @@
 uv run -m lelamp.demo chat --dry-run
 uv run -m lelamp.demo devices
 uv run -m lelamp.demo ai --dry-run --device 2
+uv run -m lelamp.demo chat --dry-run --streaming-llm --fast-path --reflex
+uv run --extra vad -m lelamp.demo ai --dry-run --device 2 \
+  --vad --streaming-asr --streaming-llm --streaming-tts --fast-path --reflex
 ```
 
-文本模式显示模型回复、通过协议校验的 JSON 及调度状态。语音模式按回车录音，默认 4 秒，可用 `--duration` 调整。运动在独立线程运行，可以继续按键录音。TTS 排队、合成或播放时会阻止开始新的普通录音。终端的 `/stop`、`/resume` 和退出命令仍然可用。
+语音模式按回车录音，默认 4 秒，可用 `--duration` 调整。TTS 排队、合成或播放时会阻止新录音。`Ctrl-C` 在生成期间取消话轮并退出，终端提示符上的 `/stop` 锁定本地停止，`/resume` 可在设备空闲后解除。`/reset` 清除会话历史。
+
+### V2 开关与事件协议
+
+| 开关 | 行为 |
+| --- | --- |
+| `--streaming-llm` / `LLM_STREAMING_ENABLED` | 默认关闭。开启后接收 SSE 文本增量。用 `--no-streaming-llm` 回到完整 JSON 响应。 |
+| `--action-first` / `LLM_ACTION_FIRST_ENABLED` | 流式 LLM 默认开启。首个完整决策通过校验即入队。`--no-action-first` 等整轮完成后才提交决策和回复。 |
+| `--incremental-tts` / `TTS_INCREMENTAL_ENABLED` | Action-First 默认开启。首段完整语音事件启动 TTS。Qwen Realtime 复用当前轮的 WebSocket，按顺序合成各段。其他 TTS 后端逐段调用。`--no-incremental-tts` 在生成完毕后统一合成。 |
+| `--fast-path` / `LLM_FAST_PATH_ENABLED` | 默认关闭。开启后按整句匹配中英文开关灯、调亮调暗、点头和摇头。相对亮度步长为 10 个百分点。明确的停止指令始终走本地路径。 |
+| `--reflex` / `LLM_REFLEX_ENABLED` | 默认关闭。终端立即显示监听或思考反馈，时延单独记录。 |
+| `LLM_HISTORY_TURNS` | 默认 0。可保留最近 1–20 组完成的用户输入和回复，仅存于内存。 |
+| `ASR_EARLY_FINAL_ENABLED` | 默认关闭。Qwen Realtime ASR 最终转写的 item ID 与提交确认一致时，可在收到 `session.finished` 前启动 LLM。缺少关联 ID 时按原流程等待结束。 |
+
+```jsonl
+{"type":"decision","intent":"motion_control","user_emotion":"neutral","actions":[{"type":"motion","name":"nod"}]}
+{"type":"speech","text":"好，我点一下头。"}
+```
+
+每轮先发送一行决策，随后可发送多行完整语句或短分句。运行时验证字段、动作注册和授权、话轮是否仍有效，并使用原调度器执行。重复决策或格式错误会终止模型流，已提交的动作不会重试。取消会停止该话轮仍在运行的工作，并移除其排队任务。流式 LLM 模式下，开始新话轮会取消上一轮尚未完成的任务。音频缓冲和 PCM 队列均有容量限制。
+
+当前语音交互为半双工。终端反馈可用于模拟和实机调试。实体反射动作、基于部分转写的预测性推理、持续监听、语音打断和 AEC 留待后续实机验证。ASR 与 TTS 的协议详情见供应商文档。[Qwen Realtime ASR](https://www.alibabacloud.com/help/en/model-studio/qwen-asr-realtime-client-events) · [Qwen Realtime TTS](https://www.alibabacloud.com/help/en/model-studio/qwen-tts-realtime-client-events)
+
+模拟模式从 `lelamp/recordings/motion_registry.json` 加载 9 个新版动作，并在启动时校验 `motions/` 下对应 CSV 的列名、帧值、采样间隔和时长。可以输入“请打个招呼”“我今天有点难过”“请做一下表示赞同的动作”“请左右摇头”或“别点头”，观察模型选择的动作与调度结果。模拟动作由 Mock 执行器确认，日志中的成功表示调度完成。
 
 新版提示词要求普通回复选择一个已获自主授权的表情动作，例如知识问答配轻点头。明确动作指令只播放请求的动作。停止、保持安静或不动、动作指令含糊或当前无合适动作时允许只回复文字。实体模式从本机授权读取 `allow_autonomous`。
 
@@ -58,6 +83,37 @@ uv run -m lelamp.demo ai --enable-motion \
   --profile mylamp-demo.json --device 2 --scale 0.25
 ```
 `--debug-ai` 会在日志显示转写和原始事件。默认日志记录交互 ID、各服务耗时、意图、情绪、验证结果及行为生命周期。默认在终端显示回复，程序不写入录音、转写或对话日志文件。启用云端服务会将音频或文本发送给相应服务。诊断输出会屏蔽当前配置的密钥。
+
+### V2 实机全链路测试
+
+在连接灯体、麦克风和扬声器的树莓派上，从仓库根目录运行。先在 `.env` 中配置 LLM、百炼 ASR 和 Qwen Realtime TTS，并按下节完成本机动作授权。下面使用 `mylamp-demo.json`、串口 `/dev/ttyACM0` 和麦克风编号 `2`。设备编号以实机输出为准。
+
+```bash
+uv run -m lelamp.demo devices
+ls /dev/ttyACM* /dev/ttyUSB*
+```
+
+```bash
+ASR_LANGUAGE=zh LLM_HISTORY_TURNS=4 \
+uv run --extra vad -m lelamp.demo ai \
+  --enable-motion --id mylamp --port /dev/ttyACM0 \
+  --profile mylamp-demo.json --device 2 --scale 0.25 \
+  --vad --streaming-asr --streaming-llm --action-first \
+  --streaming-tts --incremental-tts --reuse-audio --motion-cache \
+  --fast-path --reflex \
+  --benchmark --benchmark-label v2-hardware \
+  --benchmark-output perf-v2-hardware.jsonl
+```
+
+1. 支撑灯体并清空灯臂活动范围，按启动提示回车启用舵机。进入录音提示后，再按回车说“请点一下头，再用两句话解释天空为什么是蓝色的。”观察舵机点头并听取扬声器回复。
+2. 等上一轮播放完成后，再按回车说“点头”，验证本地快速路径。终端提示符上的 `/stop` 锁定本地停止，`/resume` 可在设备空闲后解除。
+3. 等最后一轮动作和播放完成后，输入 `q` 退出并将基准记录追加到 `perf-v2-hardware.jsonl`。
+
+标准 `ai` 入口尚未接入实体 WS2812B。可在树莓派上单独验证 LED。
+
+```bash
+sudo uv run --extra hardware -m lelamp.test.test_led_onoff --brightness 20
+```
 
 ### 百炼 ASR 返回 HTTP 400
 
@@ -93,9 +149,9 @@ sha256sum lelamp/recordings/nod.csv
 
 `--scale` 不得超过授权上限。实机授权默认只接受显式指令，符合条件的录制可由操作者设置 `allow_autonomous: true` 允许情感交互触发。程序打开串口之前预检配置指纹和 CSV 安全适配。每次播放前再读取真实关节位置、检查 follower 校准及 CSV 字节指纹。原始录制以相对位移适配并受现有位置和速度限制。正常动作包含回到本机待机姿态的轨迹。停止会取消后续帧。
 
-内置白名单是 `nod`、`headshake`、`curious`、`excited`、`happy_wiggle`、`sad`、`scanning`、`shock`、`shy`、`wake_up`、`idle`。预演可使用仓库存在的白名单动作。实体运行只发布当前本机授权的录制。`scanning` 是预设环顾动作。`idle` 和 `wake_up` 都需要显式请求，每次只播放一次。LLM 预检和实机播放都读取 `lelamp/recordings/` 下的关节录制。内部测试录制 `first_test.csv` 不进入 LLM 白名单。
+实体模式只发布本机授权的录制。内置白名单包含原有动作和新版的 `greeting`、`empathy`、`thinking`、`agreement`、`curiosity`、`shake`。`scanning` 是预设环顾动作。`idle` 和 `wake_up` 每次只播放一次。全部已注册的录制均可通过本机 profile 的 `allow_autonomous` 开启自主触发。LLM 实机预检和回放都读取 `lelamp/recordings/` 根目录下的关节录制。
 
-新版动作素材位于 `lelamp/recordings/motions/`，清单位于 `lelamp/recordings/motion_registry.json`。素材使用 `time,joint1,…,joint5` 列。接入现有播放器前需要确认关节映射和单位，再转换为现有录制格式。
+新版素材使用 `time,joint1,…,joint5` 列，五列按电机编号依次对应 `base_yaw`、`base_pitch`、`elbow_pitch`、`wrist_roll`、`wrist_pitch`，位置使用 `range_m100_100` 归一化单位。播放器直接读取该格式。更新录制内容后，先做轨迹预检与现场验证，再用新文件的 SHA-256 更新本机动作授权。
 
 扩展 `turn_left`、`turn_right`、`raise_arm` 或 `lower_head` 时，先用现有录制工具制作对应 CSV，用 `play --source recording --recordings-dir lelamp/recordings --dry-run` 检查适配后的轨迹，再完成本机安全验证。与内置动作使用相同的授权流程。目前这四个录制没有随仓库提供。
 
@@ -140,7 +196,7 @@ uv run -m unittest discover -s tests -v
 uv run -m lelamp.intelligence.evaluate --live --verbose
 ```
 
-开发验收运行 `uv run -m unittest discover -s tests -v`，共 56 项通过（30 项原有测试、26 项新增测试）。自动化测试使用 Mock 服务及机器人，包含数据协议、授权、回放、取消竞态、并行调度与完整入口回归。真实模型评估只有显式传入 `--live` 才发送 API 请求，可能产生费用。评估使用 62 条独立的[中英文用例](../lelamp/intelligence/eval_cases.jsonl)，覆盖改述、情感、对话、组合指令、否定、引用、缺失上下文、危险字段要求和不可用硬件。
+自动化测试使用 Mock 服务及机器人，包含数据协议、授权、回放、取消竞态、并行调度与完整入口回归。真实模型评估只有显式传入 `--live` 才发送 API 请求，可能产生费用。评估使用 65 条独立的[中英文用例](../lelamp/intelligence/eval_cases.jsonl)，覆盖全部 9 个新版动作、改述、情感、对话、组合指令、否定、引用、缺失上下文、危险字段要求和不可用硬件。
 
 评估报告给出意图准确率（目标 90%）、动作选择准确率、JSON 协议有效率、无动作样例的误触发率、平均 LLM 耗时和平均端到端耗时。动作按允许的动作集合和指定参数比对。端到端从构建交互计时到 Mock 行为完成，适用于文本链路。误触发率统计模型向无动作样例提出动作的比例，包括被能力校验阻止的可解析事件。API 错误在准确率和有效率中计为失败。真实模型意图准确率、百炼端到端现场语音、真实 TTS 发音和实体 LED 或动作安全均待验证。
 

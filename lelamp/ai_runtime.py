@@ -1,5 +1,6 @@
-"""Press-to-record or text input → stateless LLM → validated, scheduled behavior."""
+"""Press-to-record and text entry points for the LUMO interaction runtime."""
 
+import asyncio
 import logging
 import os
 import signal
@@ -20,22 +21,32 @@ from .demo_motion import DemoPlayer, MotionProfile
 from .demo_recordings import RecordingCache
 from .demo_speech import ASRServiceError, BailianASR, record_audio
 from .intelligence.llm_client import LLMClient, LLMError
+from .intelligence.intent_router import local_decision
 from .lighting.controller import LightingController
+from .runtime.pipeline import SUCCESS, StreamingTurn
+from .runtime.session import Session
 
 logger = logging.getLogger(__name__)
 
 
 class AIRuntime:
     def __init__(self, llm, registry, dispatcher, manager, *, asr=None, recorder=record_audio,
-                 output=print, show_json=False, capture=None, streaming_asr=False, benchmark=None):
+                 output=print, show_json=False, capture=None, streaming_asr=False, benchmark=None,
+                 streaming_llm=False, action_first=True, incremental_tts=True, fast_path=False,
+                 history_turns=0, reflex=False, run_async=asyncio.run):
         self.llm, self.registry, self.dispatcher, self.manager = llm, registry, dispatcher, manager
         self.asr, self.recorder, self.output, self.show_json = asr, recorder, output, show_json
         self.capture, self.streaming_asr, self.benchmark = capture, streaming_asr, benchmark
+        self.streaming_llm, self.action_first = streaming_llm, action_first
+        self.incremental_tts = incremental_tts and action_first
+        self.fast_path, self.reflex = fast_path, reflex
+        self.run_async = run_async
+        self.session = Session(manager, preempt=streaming_llm, history_turns=history_turns)
 
     def text(self, text):
         if not text.strip():
             return DispatchResult("rejected", "Empty input")
-        ticket = self.manager.begin_interaction()
+        ticket = self.session.begin("THINKING")
         return self._decide(ticket, text, time.monotonic())
 
     def voice(self, device, duration):
@@ -45,9 +56,10 @@ class AIRuntime:
                     detail = "Recording blocked while speech is pending/playing or local stop is active"
                     self.output(detail)
                     return DispatchResult("rejected", detail)
-                ticket = self.manager.begin_interaction()
+                ticket = self.session.begin("LISTENING")
                 started = time.monotonic()
                 trace = ticket.trace
+                self._feedback(ticket, "LISTENING")
                 realtime = None
                 try:
                     if self.streaming_asr:
@@ -72,7 +84,7 @@ class AIRuntime:
                     return self._failure(ticket, "audio", str(exc))
                 except Exception as exc:
                     return self._failure(ticket, "audio", type(exc).__name__)
-            self.manager.set_runtime("THINKING")
+            self.session.state(ticket, "THINKING")
             if not self.manager.accepts(ticket):
                 return self._failure(ticket, "ASR", "Interaction cancelled or expired")
             try:
@@ -84,6 +96,7 @@ class AIRuntime:
                         trace.mark("asr_requested")
                         text = self.asr.transcribe(audio)
                         trace.mark("asr_final")
+                    trace.mark("asr_released")
                 finally:
                     logger.info("interaction=%s asr_seconds=%.3f", ticket.id, time.monotonic() - asr_started)
             except KeyboardInterrupt:
@@ -93,22 +106,36 @@ class AIRuntime:
                 return self._failure(ticket, "ASR", str(exc))
             except Exception as exc:
                 return self._failure(ticket, "ASR", type(exc).__name__)
-        if not isinstance(text, str) or not text.strip():
-            return self._failure(ticket, "ASR", "Empty transcription")
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("interaction=%s transcript=%r", ticket.id, redact_secrets(text))
-        return self._decide(ticket, text, started)
+            if not isinstance(text, str) or not text.strip():
+                return self._failure(ticket, "ASR", "Empty transcription")
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("interaction=%s transcript=%r", ticket.id, redact_secrets(text))
+            return self._decide(ticket, text, started)
 
     def _decide(self, ticket, text, started):
         if not self.manager.accepts(ticket):
             return self._failure(ticket, "LLM", "Interaction cancelled or expired")
-        self.manager.set_runtime("THINKING")
+        self.session.state(ticket, "THINKING")
+        local = local_decision(text, self.registry.motions, enabled=self.fast_path)
+        if local is not None:
+            ticket.trace.mark("local_intent")
+            return self._dispatch(ticket, text, local, started)
+        self._feedback(ticket, "THINKING")
         llm_started = time.monotonic()
         try:
             motion, lighting = self.manager.capabilities_ready()
             capabilities = self.registry.prompt_data(motion_ready=motion, lighting_ready=lighting)
+            if self.streaming_llm:
+                turn = StreamingTurn(self, ticket)
+                result = self.run_async(turn.run(text, capabilities))
+                speech = " ".join(turn.speech)
+                if result.status in SUCCESS:
+                    self._reply(ticket, text, speech, display=not self.incremental_tts)
+                return self._finish_turn(ticket, result, started)
             ticket.trace.mark("llm_requested")
-            raw = self.llm.decide(text, capabilities)
+            history = self.session.messages()
+            options = {"history": history} if history else {}
+            raw = self.llm.decide(text, capabilities, **options)
             ticket.trace.mark("llm_returned")
         except KeyboardInterrupt:
             self._interrupted(ticket)
@@ -119,8 +146,11 @@ class AIRuntime:
             return self._failure(ticket, "LLM", type(exc).__name__)
         finally:
             logger.info("interaction=%s llm_seconds=%.3f", ticket.id, time.monotonic() - llm_started)
+        return self._dispatch(ticket, text, raw, started)
+
+    def _dispatch(self, ticket, text, raw, started):
+        ticket.trace.mark("action_decision_received")
         event, result = self.dispatcher.dispatch(ticket, raw)
-        self._observed(ticket, result)
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("interaction=%s behavior_json=%r", ticket.id, redact_secrets(str(raw)))
         if event:
@@ -128,16 +158,35 @@ class AIRuntime:
                         ticket.id, event.intent, event.user_emotion)
         else:
             logger.info("interaction=%s validation=%s", ticket.id, result.status)
-        if result.status in ("accepted", "success"):
-            if event.speech:
-                self.output(f"LUMO: {redact_secrets(event.speech)}")
-            if self.show_json:
-                self.output(redact_secrets(raw))
-        elif event and self.show_json:
-            self.output(redact_secrets(raw))
-        self.output(f"[{ticket.id}] {result.status} {result.detail}".rstrip())
+        if event and self.show_json:
+            self.show_event(raw)
+        if event and result.status in SUCCESS:
+            self._reply(ticket, text, event.speech)
+        return self._finish_turn(ticket, result, started)
+
+    def show_event(self, raw):
+        self.output(redact_secrets(raw))
+
+    def show_reply(self, speech):
+        self.output(f"LUMO: {redact_secrets(speech)}")
+
+    def _reply(self, ticket, text, speech, *, display=True):
+        if speech and self.manager.is_current(ticket):
+            if display:
+                self.show_reply(speech)
+            self.session.remember(ticket, text, speech)
+
+    def _feedback(self, ticket, state):
+        if self.reflex and self.manager.is_current(ticket):
+            self.output("Listening…" if state == "LISTENING" else "Thinking…")
+            ticket.trace.mark(f"reflex_{state.lower()}")
+
+    def _finish_turn(self, ticket, result, started):
+        self._observed(ticket, result)
+        self.output(f"[{ticket.id}] {result.status} {redact_secrets(result.detail)}".rstrip())
         logger.info("interaction=%s interaction_seconds=%.3f", ticket.id, time.monotonic() - started)
-        self.manager.set_runtime("IDLE" if result.status in ("accepted", "success") else "ERROR")
+        state = "INTERRUPTED" if result.status == "cancelled" else "ERROR"
+        self.session.state(ticket, "IDLE" if result.status in SUCCESS else state)
         return result
 
     def _interrupted(self, ticket):
@@ -146,7 +195,7 @@ class AIRuntime:
 
     def _failure(self, ticket, stage, detail):
         self.manager.discard(ticket)
-        self.manager.set_runtime("ERROR")
+        self.session.state(ticket, "ERROR")
         detail = redact_secrets(detail)
         logger.error("interaction=%s stage=%s failed: %s", ticket.id, stage, detail)
         self.output(f"[{ticket.id}] {stage} failed: {detail}")
@@ -157,8 +206,10 @@ class AIRuntime:
         return result
 
 
-def _option(cli, env):
-    return env_flag(env) if cli is None else cli
+def _option(cli, env, default=False):
+    if cli is not None:
+        return cli
+    return env_flag(env) if env in os.environ else default
 
 
 def run_cli(args, parser, connect_robot, *, lighting_factory=None):
@@ -186,6 +237,16 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
                                    else args.streaming_asr)
         vad = voice and _option(args.vad, "VAD_ENABLED")
         streaming_tts = _option(args.streaming_tts, "TTS_STREAMING_ENABLED")
+        streaming_llm = _option(args.streaming_llm, "LLM_STREAMING_ENABLED")
+        action_first = streaming_llm and _option(args.action_first, "LLM_ACTION_FIRST_ENABLED", True)
+        incremental_tts = action_first and _option(args.incremental_tts, "TTS_INCREMENTAL_ENABLED", True)
+        fast_path = _option(args.fast_path, "LLM_FAST_PATH_ENABLED")
+        reflex = _option(args.reflex, "LLM_REFLEX_ENABLED")
+        history_turns = int(os.getenv("LLM_HISTORY_TURNS", "0"))
+        if not 0 <= history_turns <= 20:
+            raise ValueError("LLM_HISTORY_TURNS must be between 0 and 20")
+        if (args.action_first and not streaming_llm) or (args.incremental_tts and not action_first):
+            raise ValueError("Action-first requires streaming LLM and incremental TTS requires action-first")
         reuse = _option(args.reuse_audio, "AUDIO_REUSE_ENABLED")
         cache_motion = args.enable_motion and _option(args.motion_cache, "MOTION_CACHE_ENABLED")
         recording_cache = RecordingCache() if cache_motion else None
@@ -196,8 +257,12 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
             capture = MicrophoneCapture(settings, reuse=reuse)
         label = args.benchmark_label or "/".join((
             "vad" if vad else "fixed", "realtime-asr" if streaming_asr else "http-asr",
+            "early-final" if streaming_asr and env_flag("ASR_EARLY_FINAL_ENABLED") else "standard-final",
             "realtime-tts" if streaming_tts else "configured-tts", "reuse" if reuse else "per-turn",
-            "motion-cache" if cache_motion else "no-motion-cache"))
+            "motion-cache" if cache_motion else "no-motion-cache",
+            ("stream-action" if action_first else "stream-buffered") if streaming_llm else "batch-llm",
+            "segments" if incremental_tts else "full-reply", "fast" if fast_path else "cloud",
+            "reflex" if reflex else "no-reflex"))
         if args.benchmark:
             benchmark = Benchmark(label, args.benchmark_output)
         llm = LLMClient.from_env()
@@ -231,9 +296,17 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
             print("Motion is simulated. Lighting is simulated unless a verified backend is initialized.")
         manager = BehaviorManager(motion, lighting, tts)
         dispatcher = CommandDispatcher(registry, manager, motion, lighting, tts)
-        runtime = AIRuntime(llm, registry, dispatcher, manager, asr=asr, show_json=args.mode == "chat",
-                            capture=capture, streaming_asr=streaming_asr, benchmark=benchmark)
-        _input_loop(args, runtime, manager)
+        with asyncio.Runner() as runner, ExitStack() as transport:
+            if streaming_llm:
+                connection = llm.streaming_session()
+                runner.run(connection.__aenter__())
+                transport.callback(lambda: runner.run(connection.__aexit__(None, None, None)))
+            runtime = AIRuntime(
+                llm, registry, dispatcher, manager, asr=asr, show_json=args.mode == "chat",
+                capture=capture, streaming_asr=streaming_asr, benchmark=benchmark, streaming_llm=streaming_llm,
+                action_first=action_first, incremental_tts=incremental_tts, fast_path=fast_path,
+                history_turns=history_turns, reflex=reflex, run_async=runner.run)
+            _input_loop(args, runtime, manager)
     except (KeyboardInterrupt, EOFError):
         if manager:
             manager.local_stop()
@@ -293,8 +366,8 @@ def _initialize_lighting(factory, *, fallback):
 def _input_loop(args, runtime, manager):
     text_mode = args.mode == "chat"
     while True:
-        prompt = ("You (/stop, /resume, /quit): " if text_mode else
-                  "Enter to record; /stop, /resume, q to quit: ")
+        prompt = ("You (/stop, /resume, /reset, /quit): " if text_mode else
+                  "Enter to record; /stop, /resume, /reset, q to quit: ")
         try:
             text = input(prompt)
         except EOFError:
@@ -307,6 +380,9 @@ def _input_loop(args, runtime, manager):
             print("Local stop latched.")
         elif command == "/resume":
             print("Local stop cleared." if manager.resume() else "Resume refused. Check runtime state.")
+        elif command == "/reset":
+            runtime.session.clear()
+            print("Conversation history cleared.")
         elif manager.state()["runtime"] == "STOPPED":
             print("Local stop is active. Use /resume when safe.")
         elif text_mode:

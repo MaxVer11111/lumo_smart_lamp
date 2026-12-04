@@ -4,6 +4,7 @@ import bisect
 import csv
 import hashlib
 import io
+import json
 import math
 from collections import OrderedDict
 from pathlib import Path
@@ -13,6 +14,9 @@ from .demo_motion import JOINTS
 
 RECORDINGS_DIR = Path(__file__).parent / "recordings"
 AI_MOTION_DIR = RECORDINGS_DIR
+MOTION_REGISTRY = RECORDINGS_DIR / "motion_registry.json"
+NUMBERED_HEADER = ["time", "joint1", "joint2", "joint3", "joint4", "joint5"]
+RECORDING_HEADER = ["timestamp", *JOINTS]
 VOICE_RECORDINGS = {name: name for name in (
     "nod", "headshake", "curious", "excited", "happy_wiggle", "sad",
     "scanning", "shock", "shy", "wake_up", "idle",
@@ -23,6 +27,36 @@ VOICE_RECORDINGS["greet"] = "happy_wiggle"
 def available_recordings(recordings_dir=None):
     folder = RECORDINGS_DIR if recordings_dir is None else recordings_dir
     return sorted(p.stem for p in folder.glob("*.csv"))
+
+
+def load_preview_motions(registry_path=None):
+    """Validate the preview library against its manifest."""
+    path = registry_path or MOTION_REGISTRY
+    registry = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(registry, dict) or not registry:
+        raise ValueError("Motion preview registry must be a nonempty object")
+    for name, entry in registry.items():
+        filename = f"motions/{name}.csv"
+        if not name.isidentifier() or not isinstance(entry, dict) or entry.get("file") != filename:
+            raise ValueError(f"Invalid preview recording entry for {name}")
+        duration, fps = entry.get("duration"), entry.get("fps")
+        if any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+               for value in (duration, fps)):
+            raise ValueError(f"Invalid preview duration or frame rate for {name}")
+        with (path.parent / filename).open(encoding="utf-8", newline="") as source:
+            reader = csv.reader(source)
+            if next(reader, None) != NUMBERED_HEADER:
+                raise ValueError(f"Invalid preview CSV header for {name}")
+            frame_count = 0
+            for index, row in enumerate(reader):
+                frame = [float(value) for value in row]
+                if (len(frame) != 6 or not all(math.isfinite(value) for value in frame)
+                        or not math.isclose(frame[0], index / fps, rel_tol=0, abs_tol=1e-6)):
+                    raise ValueError(f"Invalid preview frame {index} for {name}")
+                frame_count += 1
+            if frame_count < 2 or not math.isclose((frame_count - 1) / fps, duration, abs_tol=1e-6):
+                raise ValueError(f"Preview duration does not match the CSV for {name}")
+    return registry
 
 
 class RecordingCache:
@@ -82,10 +116,15 @@ def adapt_recording(profile, name, scale=0.25, fps=30, *, expected_sha256=None, 
 
 def _adapt_csv(raw, profile, name, scale, fps):
     with io.StringIO(raw.decode("utf-8"), newline="") as source:
-        reader = csv.DictReader(source)
-        if set(reader.fieldnames or ()) != {"timestamp", *JOINTS}:
-            raise ValueError("Recording must contain timestamp and exactly five joint columns")
-        rows = [{key: float(value) for key, value in row.items()} for row in reader]
+        reader = csv.reader(source)
+        columns = next(reader, [])
+        if columns == NUMBERED_HEADER:
+            # Numbered positions use the same normalized units and follow motor ID order.
+            columns = RECORDING_HEADER
+        if len(columns) != len(RECORDING_HEADER) or set(columns) != set(RECORDING_HEADER):
+            raise ValueError("Recording must contain a timestamp and exactly five joint columns")
+        rows = [{key: float(value) for key, value in zip(columns, row, strict=True)}
+                for row in reader if row]
     if len(rows) < 2 or any(not math.isfinite(v) for row in rows for v in row.values()):
         raise ValueError("Recording requires at least two finite frames")
     times = [row["timestamp"] - rows[0]["timestamp"] for row in rows]

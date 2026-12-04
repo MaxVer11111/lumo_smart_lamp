@@ -261,11 +261,12 @@ Configure the independent LLM and Bailian ASR settings in `.env` using
 uv run -m lelamp.demo chat --dry-run
 uv run -m lelamp.demo ai --dry-run --device 0
 uv run --extra vad -m lelamp.demo ai --dry-run --device 0 \
-  --vad --streaming-asr --streaming-tts
+  --vad --streaming-asr --streaming-llm --streaming-tts --fast-path
 ```
 
-Each turn sends the current input and available capabilities to an
-OpenAI-compatible model. The demo validates and schedules its response locally.
+Simple controls can run locally. The streaming mode validates and schedules the
+model's action decision as soon as it arrives, then synthesizes complete speech
+segments while generation continues.
 See the [LLM integration guide](docs/llm_integration.md) for
 physical motion authorization, local stop controls, TTS, and live model evaluation.
 The [low-latency guide](docs/low_latency_optimization.md) covers voice endpointing,
