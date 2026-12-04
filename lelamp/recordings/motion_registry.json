@@ -1,0 +1,65 @@
+{
+  "greeting": {
+    "file": "motions/greeting.csv",
+    "duration": 2.1,
+    "default_speed": 1.0,
+    "default_intensity": 1.0,
+    "fps": 50.0
+  },
+  "excited": {
+    "file": "motions/excited.csv",
+    "duration": 3.4,
+    "default_speed": 1.0,
+    "default_intensity": 1.0,
+    "fps": 50.0
+  },
+  "empathy": {
+    "file": "motions/empathy.csv",
+    "duration": 4.0,
+    "default_speed": 1.0,
+    "default_intensity": 1.0,
+    "fps": 50.0
+  },
+  "thinking": {
+    "file": "motions/thinking.csv",
+    "duration": 4.6,
+    "default_speed": 1.0,
+    "default_intensity": 1.0,
+    "fps": 50.0
+  },
+  "agreement": {
+    "file": "motions/agreement.csv",
+    "duration": 1.4,
+    "default_speed": 1.0,
+    "default_intensity": 1.0,
+    "fps": 50.0
+  },
+  "curiosity": {
+    "file": "motions/curiosity.csv",
+    "duration": 2.8,
+    "default_speed": 1.0,
+    "default_intensity": 1.0,
+    "fps": 50.0
+  },
+  "idle": {
+    "file": "motions/idle.csv",
+    "duration": 1.0,
+    "default_speed": 1.0,
+    "default_intensity": 1.0,
+    "fps": 50.0
+  },
+  "nod": {
+    "file": "motions/nod.csv",
+    "duration": 2.2,
+    "default_speed": 1.0,
+    "default_intensity": 1.0,
+    "fps": 50.0
+  },
+  "shake": {
+    "file": "motions/shake.csv",
+    "duration": 2.2,
+    "default_speed": 1.0,
+    "default_intensity": 1.0,
+    "fps": 50.0
+  }
+}
