@@ -13,7 +13,7 @@ from .behavior.performance import mark
 from .demo_motion import JOINTS
 
 RECORDINGS_DIR = Path(__file__).parent / "recordings"
-AI_MOTION_DIR = RECORDINGS_DIR
+AI_MOTION_DIR = RECORDINGS_DIR/ "motions"
 MOTION_REGISTRY = RECORDINGS_DIR / "motion_registry.json"
 NUMBERED_HEADER = ["time", "joint1", "joint2", "joint3", "joint4", "joint5"]
 RECORDING_HEADER = ["timestamp", *JOINTS]
@@ -171,3 +171,34 @@ def recording_trajectory(profile, start, name, scale=0.25, fps=30, *, expected_s
     intro = profile.trajectory(start, "", fps, targets=[profile.neutral])
     outro = profile.trajectory(frames[-1], "", fps, targets=[profile.neutral])
     return intro + frames[1:] + outro[1:], info
+def load_adapted_actions(csv_path):
+    """
+    自适应读取 CSV 动作文件，自动兼容 joint1..joint5 与 *.pos 两类格式。
+    返回: list of dict，每个 dict 都是 send_action 可以直接识别的 { 'base_yaw.pos': ..., ... }
+    """
+    import csv
+    with open(csv_path, mode="r", encoding="utf-8", newline="") as f:
+        reader = csv.reader(f)
+        header = next(reader, [])
+        if not header:
+            return []
+        
+        # 如果是 joint1..joint5 格式，自动对齐转换为 5 个硬件舵机名
+        if header == NUMBERED_HEADER or header[0] == "time":
+            field_map = dict(zip(NUMBERED_HEADER[1:], JOINTS))
+            actions = []
+            for row in reader:
+                if not row or len(row) < 6:
+                    continue
+                # 提取 joint1..joint5 并映射为 *.pos
+                actions.append({field_map[k]: float(v) for k, v in zip(NUMBERED_HEADER[1:], row[1:])})
+            return actions
+        
+        # 如果本来就是 *.pos 格式
+        col_names = header[1:]
+        actions = []
+        for row in reader:
+            if not row:
+                continue
+            actions.append({k: float(v) for k, v in zip(col_names, row[1:]) if k.endswith(".pos")})
+        return actions

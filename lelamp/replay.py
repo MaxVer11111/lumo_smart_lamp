@@ -6,6 +6,23 @@ import os
 from .follower import LeLampFollowerConfig, LeLampFollower
 from lerobot.utils.robot_utils import busy_wait
 
+# 硬件舵机名映射表
+JOINT_NAMES = ["base_yaw.pos", "base_pitch.pos", "elbow_pitch.pos", "wrist_roll.pos", "wrist_pitch.pos"]
+
+def adapt_row(row):
+    """自适应转换：支持 joint1..joint5 和 *.pos 两种表头"""
+    action = {}
+    if "joint1" in row:
+        for idx, joint_name in enumerate(JOINT_NAMES, start=1):
+            key = f"joint{idx}"
+            if key in row and row[key] != "":
+                action[joint_name] = float(row[key])
+    else:
+        for key, value in row.items():
+            if key.endswith(".pos") and value != "":
+                action[key] = float(value)
+    return action
+
 def main():
     parser = argparse.ArgumentParser(description="Replay recorded actions from CSV file")
     parser.add_argument('--name', type=str, required=True, help='Name of the recording to replay')
@@ -19,13 +36,14 @@ def main():
     robot.connect(calibrate=False)
 
     try:
-        # Build CSV filename from name and lamp ID
-        recordings_dir = os.path.join(os.path.dirname(__file__), "recordings")
+        # 优先从 recordings/motions/ 查找动作，找不到再查 recordings/
+        base_dir = os.path.dirname(__file__)
         csv_filename = f"{args.name}.csv"
-        csv_path = os.path.join(recordings_dir, csv_filename)
+        csv_path = os.path.join(base_dir, "recordings", "motions", csv_filename)
+        if not os.path.exists(csv_path):
+            csv_path = os.path.join(base_dir, "recordings", csv_filename)
 
-        # Read CSV file and replay actions
-        with open(csv_path, 'r') as csvfile:
+        with open(csv_path, 'r', encoding='utf-8') as csvfile:
             csv_reader = csv.DictReader(csvfile)
             actions = list(csv_reader)
     
@@ -34,9 +52,9 @@ def main():
         for row in actions:
             t0 = time.perf_counter()
         
-            # Extract action data (exclude timestamp column)
-            action = {key: float(value) for key, value in row.items() if key != 'timestamp'}
-            robot.send_action(action)
+            action = adapt_row(row)
+            if action:
+                robot.send_action(action)
         
             busy_wait(1.0 / args.fps - (time.perf_counter() - t0))
     
