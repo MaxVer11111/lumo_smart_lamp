@@ -35,6 +35,7 @@ class CommandDispatcher:
     def dispatch(self, ticket, raw):
         if not self.manager.accepts(ticket):
             return None, DispatchResult("rejected", "Interaction is stale, expired or already dispatched")
+        ticket.trace.mark("validation_started")
         motion_ready, lighting_ready = self.manager.capabilities_ready()
         try:
             event = self.validate(raw, motion_ready=motion_ready, lighting_ready=lighting_ready)
@@ -51,12 +52,7 @@ class CommandDispatcher:
         ticket.trace.mark("validated")
         if event.intent == "stop":
             return event, self.manager.submit(ticket, (), stop=True)
-        if event.intent == "emotion_expression":
-            priority = Priority.P2
-        elif event.intent in ("conversation", "no_action"):
-            priority = Priority.P3
-        else:
-            priority = Priority.P1
+        priority = _priority(event)
         jobs = []
         for action in event.actions:
             if action.type == "motion":
@@ -83,3 +79,18 @@ class CommandDispatcher:
 
             jobs.append(Job(ticket, "audio", "speech", priority, speak))
         return event, self.manager.submit(ticket, jobs)
+
+    def stream_speech(self, ticket, event, buffer):
+        def speak(cancel):
+            return buffer.play(self.tts, cancel, ticket.id)
+
+        return self.manager.submit(
+            ticket, [Job(ticket, "audio", "streaming speech", _priority(event), speak)], continuation=True)
+
+
+def _priority(event):
+    if event.intent == "emotion_expression":
+        return Priority.P2
+    if event.intent in ("conversation", "no_action"):
+        return Priority.P3
+    return Priority.P1

@@ -5,6 +5,22 @@ import threading
 from typing import Any, List, Dict, Optional, Tuple
 from lelamp.follower import LeLampFollowerConfig, LeLampFollower
 
+JOINT_NAMES = ["base_yaw.pos", "base_pitch.pos", "elbow_pitch.pos", "wrist_roll.pos", "wrist_pitch.pos"]
+
+def adapt_row(row: dict) -> dict:
+    """自适应转换：支持 joint1..joint5 和 *.pos 两种表头"""
+    action = {}
+    if "joint1" in row:
+        for idx, joint_name in enumerate(JOINT_NAMES, start=1):
+            key = f"joint{idx}"
+            if key in row and row[key] != "":
+                action[joint_name] = float(row[key])
+    else:
+        for key, value in row.items():
+            if key.endswith(".pos") and value != "":
+                action[key] = float(value)
+    return action
+
 
 class AnimationService:
     def __init__(self, port: str, lamp_id: str, fps: int = 30, duration: float = 5.0, idle_recording: str = "idle"):
@@ -15,7 +31,12 @@ class AnimationService:
         self.idle_recording = idle_recording
         self.robot_config = LeLampFollowerConfig(port=port, id=lamp_id)
         self.robot: LeLampFollower = None
-        self.recordings_dir = os.path.join(os.path.dirname(__file__), "..", "..", "recordings")
+        # 优先指向 recordings/motions 作为权威动作库
+        motions_dir = os.path.join(os.path.dirname(__file__), "..", "..", "recordings", "motions")
+        if os.path.exists(motions_dir):
+            self.recordings_dir = motions_dir
+        else:
+            self.recordings_dir = os.path.join(os.path.dirname(__file__), "..", "..", "recordings")
         
         # State management
         self._recording_cache: Dict[str, List[Dict[str, float]]] = {}
@@ -127,11 +148,9 @@ class AnimationService:
         try:
             # Handle interpolation to first frame
             if self._interpolation_frames > 0 and self._interpolation_target is not None:
-                # Calculate interpolation progress
                 progress = 1.0 - (self._interpolation_frames / (self.duration * self.fps))
                 progress = max(0.0, min(1.0, progress))
                 
-                # Interpolate between current state and target
                 interpolated_action = {}
                 for joint in self._interpolation_target.keys():
                     current_val = self._current_state.get(joint, 0)
@@ -152,23 +171,19 @@ class AnimationService:
             else:
                 # Recording finished
                 if self._current_recording != self.idle_recording:
-                    # Interpolate back to idle
                     idle_actions = self._load_recording(self.idle_recording)
                     if idle_actions is not None and len(idle_actions) > 0:
                         self._current_recording = self.idle_recording
                         self._current_actions = idle_actions
                         self._current_frame_index = 0
-                        # Set up interpolation back to idle
                         if self._current_state is not None:
                             self._interpolation_frames = int(self.duration * self.fps)
                             self._interpolation_target = idle_actions[0]
                 else:
-                    # Loop idle recording
                     self._current_frame_index = 0
                     
         except Exception as e:
             print(f"Error in playback: {e}")
-            # Reset to safe state
             self._current_recording = None
             self._current_actions = []
             self._current_frame_index = 0
@@ -183,7 +198,6 @@ class AnimationService:
         
         for filename in os.listdir(self.recordings_dir):
             if filename.endswith(suffix):
-                # Remove the lamp_id suffix to get the recording name
                 recording_name = filename[:-len(suffix)]
                 recordings.append(recording_name)
         
@@ -191,27 +205,30 @@ class AnimationService:
     
     def _load_recording(self, recording_name: str) -> Optional[List[Dict[str, float]]]:
         """Load a recording from cache or file"""
-        # Check cache first
         if recording_name in self._recording_cache:
             return self._recording_cache[recording_name]
         
         csv_filename = f"{recording_name}.csv"
         csv_path = os.path.join(self.recordings_dir, csv_filename)
         
+        # 兼容备用路径
+        if not os.path.exists(csv_path):
+            fallback_dir = os.path.join(os.path.dirname(__file__), "..", "..", "recordings")
+            csv_path = os.path.join(fallback_dir, csv_filename)
+        
         if not os.path.exists(csv_path):
             print(f"Recording not found: {csv_path}")
             return None
         
         try:
-            with open(csv_path, 'r') as csvfile:
+            with open(csv_path, 'r', encoding='utf-8') as csvfile:
                 csv_reader = csv.DictReader(csvfile)
                 actions = []
                 for row in csv_reader:
-                    # Extract action data (exclude timestamp column)
-                    action = {key: float(value) for key, value in row.items() if key != 'timestamp'}
-                    actions.append(action)
+                    action = adapt_row(row)
+                    if action:
+                        actions.append(action)
             
-            # Cache the recording
             self._recording_cache[recording_name] = actions
             return actions
             

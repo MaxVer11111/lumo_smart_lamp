@@ -1,9 +1,11 @@
-"""One non-streaming Chat Completions request per interaction."""
+"""Streaming and non-streaming OpenAI-compatible Chat Completions."""
 
+import asyncio
 import math
 import os
+from contextlib import asynccontextmanager, nullcontext
 
-from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, OpenAI
 
 from .prompts import system_prompt
 
@@ -13,7 +15,7 @@ class LLMError(RuntimeError):
 
 
 class LLMClient:
-    def __init__(self, *, client=None, model=None, temperature=0.3, max_tokens=512,
+    def __init__(self, *, client=None, async_client=None, model=None, temperature=0.3, max_tokens=512,
                  timeout=15, response_format="text", token_parameter="max_tokens"):
         if not model or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Set LLM_MODEL and a positive finite LLM_TIMEOUT")
@@ -24,7 +26,9 @@ class LLMClient:
         if token_parameter not in ("max_tokens", "max_completion_tokens", ""):
             raise ValueError("Invalid LLM_TOKEN_PARAMETER")
         self.client = client
+        self.async_client = async_client
         self.model = model
+        self.timeout = timeout
         self.options = {}
         if temperature is not None:
             self.options["temperature"] = temperature
@@ -32,12 +36,17 @@ class LLMClient:
             self.options[token_parameter] = max_tokens
         if response_format == "json_object":
             self.options["response_format"] = {"type": response_format}
-        if self.client is None:
-            url = os.getenv("LLM_BASE_URL", "").strip()
-            key = os.getenv("LLM_API_KEY", "").strip()
-            if not url or not key:
+        self._connection = {}
+        if self.client is None and self.async_client is None:
+            self._connection = {
+                "base_url": os.getenv("LLM_BASE_URL", "").strip(),
+                "api_key": os.getenv("LLM_API_KEY", "").strip(),
+                "timeout": timeout,
+                "max_retries": 0,
+            }
+            if not self._connection["base_url"] or not self._connection["api_key"]:
                 raise ValueError("Set LLM_BASE_URL and LLM_API_KEY")
-            self.client = OpenAI(base_url=url, api_key=key, timeout=timeout, max_retries=0)
+            self.client = OpenAI(**self._connection)
 
     @classmethod
     def from_env(cls):
@@ -56,9 +65,16 @@ class LLMClient:
                    response_format=os.getenv("LLM_RESPONSE_FORMAT", "text").strip(),
                    token_parameter=os.getenv("LLM_TOKEN_PARAMETER", "max_tokens").strip())
 
-    def decide(self, text, capabilities):
-        messages = [{"role": "system", "content": system_prompt(capabilities)},
-                    {"role": "user", "content": text}]
+    @staticmethod
+    def _messages(text, capabilities, history, *, streaming=False):
+        return [
+            {"role": "system", "content": system_prompt(capabilities, streaming=streaming, history=bool(history))},
+            *history,
+            {"role": "user", "content": text},
+        ]
+
+    def decide(self, text, capabilities, *, history=()):
+        messages = self._messages(text, capabilities, history)
         try:
             result = self.client.chat.completions.create(
                 model=self.model, messages=messages, stream=False, **self.options)
@@ -83,3 +99,51 @@ class LLMClient:
         if not isinstance(content, str) or not content.strip():
             raise LLMError("LLM returned empty content")
         return content
+
+    @asynccontextmanager
+    async def streaming_session(self):
+        if self.async_client is not None:
+            yield
+        else:
+            async with AsyncOpenAI(**self._connection) as client:
+                self.async_client = client
+                try:
+                    yield
+                finally:
+                    self.async_client = None
+
+    async def stream(self, text, capabilities, *, history=()):
+        options = {key: value for key, value in self.options.items() if key != "response_format"}
+        messages = self._messages(text, capabilities, history, streaming=True)
+        try:
+            async with asyncio.timeout(self.timeout):
+                # Standalone callers also get deterministic transport cleanup.
+                async with (nullcontext(self.async_client) if self.async_client is not None
+                            else AsyncOpenAI(**self._connection)) as client:
+                    stream = await client.chat.completions.create(
+                        model=self.model, messages=messages, stream=True, **options)
+                    async with stream:
+                        finished = False
+                        async for chunk in stream:
+                            if not chunk.choices:
+                                continue
+                            choice = chunk.choices[0]
+                            delta = choice.delta
+                            if (finished or getattr(delta, "refusal", None)
+                                    or getattr(delta, "tool_calls", None)
+                                    or getattr(delta, "function_call", None)
+                                    or choice.finish_reason not in (None, "stop")):
+                                raise LLMError("LLM stream was incomplete or refused")
+                            if delta.content:
+                                if not isinstance(delta.content, str):
+                                    raise LLMError("LLM stream returned invalid content")
+                                yield delta.content
+                            finished = choice.finish_reason == "stop"
+                        if not finished:
+                            raise LLMError("LLM stream ended without a completion marker")
+        except (TimeoutError, APITimeoutError):
+            raise LLMError("LLM stream timed out") from None
+        except APIConnectionError:
+            raise LLMError("Could not connect to the LLM service") from None
+        except APIStatusError as exc:
+            raise LLMError(f"LLM stream HTTP {exc.status_code}") from None

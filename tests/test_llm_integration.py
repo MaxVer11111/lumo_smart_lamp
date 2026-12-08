@@ -20,7 +20,7 @@ from lelamp.behavior.manager import BehaviorManager
 from lelamp.behavior.motion import MockMotion, RecordedMotion
 from lelamp.demo import main
 from lelamp.demo_motion import JOINTS, DemoPlayer, MotionProfile
-from lelamp.demo_recordings import AI_MOTION_DIR
+from lelamp.demo_recordings import AI_MOTION_DIR, load_preview_motions
 from lelamp.demo_speech import BailianASR
 from lelamp.intelligence.evaluate import actions_match, evaluate, read_cases
 from lelamp.intelligence.llm_client import LLMClient, LLMError
@@ -97,7 +97,7 @@ class SchemaTests(Harness):
             raw("motion_control", [gesture("../nod")]),
             raw("motion_control", [gesture("first_test")]),
             raw("motion_control", [gesture("unavailable")]),
-            raw("motion_control", [gesture(), gesture("headshake")]),
+            raw("motion_control", [gesture(), gesture("shake")]),
             raw("motion_control", [gesture(), gesture(), gesture()]),
             raw("motion_control"),
             raw("conversation", [gesture()]),
@@ -144,14 +144,13 @@ class SchemaTests(Harness):
     def test_permissions_by_intent_and_supported_combinations(self):
         lighting = LightingController()
         self.build(lighting=lighting)
-        self.assertEqual(self.submit(raw("emotion_expression", [gesture("scanning")])).status, "unsupported")
         self.assertEqual(self.outcomes(self.submit(raw("combined_control", [gesture(), light()]))),
                          ["success", "success"])
         self.assertTrue(lighting.state()["on"])
-        self.assertEqual(self.outcomes(self.submit(raw("combined_control", [light("turn_off"), gesture("headshake")]))),
+        self.assertEqual(self.outcomes(self.submit(raw("combined_control", [light("turn_off"), gesture("shake")]))),
                          ["success", "success"])
         self.assertFalse(lighting.state()["on"])
-        self.assertEqual([call.args[0].name for call in self.motion.play.call_args_list], ["nod", "headshake"])
+        self.assertEqual([call.args[0].name for call in self.motion.play.call_args_list], ["nod", "shake"])
         for operation, value, expected in (("set_brightness", 50, 50),
                                            ("increase_brightness", 100, 100),
                                            ("decrease_brightness", 100, 0)):
@@ -163,6 +162,45 @@ class SchemaTests(Harness):
 
 
 class CapabilityTests(Harness):
+    def test_preview_dispatches_the_new_library(self):
+        self.build()
+        registry = load_preview_motions()
+        self.assertEqual(set(registry), {"greeting", "excited", "empathy", "thinking", "agreement",
+                                         "curiosity", "idle", "nod", "shake"})
+        self.assertEqual({motion["name"]: motion["recording"] for motion in self.registry.prompt_data()["motions"]},
+                         {name: entry["file"] for name, entry in registry.items()})
+        for name, entry in registry.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.outcomes(self.submit(raw("emotion_expression", [gesture(name)]))), ["success"])
+                capability = self.motion.play.call_args.args[0]
+                self.assertEqual(capability.recording, entry["file"])
+                self.assertFalse(capability.hardware_verified)
+        self.assertEqual(self.submit(raw("motion_control", [gesture("headshake")])).status, "rejected")
+
+    def test_preview_rejects_a_recording_with_invalid_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "motion_registry.json"
+            path.write_text(json.dumps({"nod": {"file": "motions/nod.csv", "duration": 0.02, "fps": 50}}))
+            recording = path.parent / "motions" / "nod.csv"
+            recording.parent.mkdir()
+            recording.write_text("time,joint1,joint2,joint3,joint4,joint5\n0,0,0,0,0,0\n0.02,0,0,nan,0,0\n")
+            with self.assertRaisesRegex(ValueError, "Invalid preview frame"):
+                load_preview_motions(path)
+
+    def test_physical_autonomous_idle_follows_profile_permission(self):
+        profile = verified_profile()
+        profile.data["ai_motion"]["actions"]["idle"] = {
+            "recording_sha256": recording_fingerprint("idle.csv"),
+            "max_scale": 0.25,
+            "allow_autonomous": False,
+        }
+        self.build(registry=CapabilityRegistry(simulated=False, motion=True, profile=profile))
+        gesture_event = raw("emotion_expression", [gesture("idle")])
+        self.assertEqual(self.submit(gesture_event).status, "unsupported")
+        profile.data["ai_motion"]["actions"]["idle"]["allow_autonomous"] = True
+        self.build(registry=CapabilityRegistry(simulated=False, motion=True, profile=profile))
+        self.assertEqual(self.outcomes(self.submit(gesture_event)), ["success"])
+
     def test_real_registry_requires_profile_verified_scale_and_known_content(self):
         with self.assertRaises(ValueError):
             CapabilityRegistry(simulated=False, motion=True, profile=MotionProfile(profile_data()))
@@ -302,7 +340,7 @@ class SchedulingTests(Harness):
         self.motion.play.side_effect = play
         first = self.submit(raw("motion_control", [gesture()]))
         self.assertTrue(entered.wait(2))
-        queued = self.submit(raw("motion_control", [gesture("headshake")]))
+        queued = self.submit(raw("motion_control", [gesture("shake")]))
         self.assertEqual(self.submit(STOP).status, "success")
         self.assertEqual(self.outcomes(first), ["cancelled"])
         self.assertEqual(self.outcomes(queued), ["cancelled"])
@@ -329,8 +367,8 @@ class SchedulingTests(Harness):
         try:
             first = self.submit(raw("emotion_expression", [gesture("excited")]))
             self.assertTrue(entered.wait(2))
-            queued = self.submit(raw("emotion_expression", [gesture("curious")]))
-            high = self.submit(raw("motion_control", [gesture("headshake")]))
+            queued = self.submit(raw("emotion_expression", [gesture("curiosity")]))
+            high = self.submit(raw("motion_control", [gesture("shake")]))
             self.assertTrue(cancelled.wait(2))
             self.assertFalse(next_entered.is_set())
             self.assertEqual(self.outcomes(queued), ["cancelled"])
@@ -338,7 +376,7 @@ class SchedulingTests(Harness):
             released.set()
         self.assertEqual(self.outcomes(first), ["cancelled"])
         self.assertEqual(self.outcomes(high), ["success"])
-        self.assertEqual(visits, ["excited", "headshake"])
+        self.assertEqual(visits, ["excited", "shake"])
 
     def test_duplicate_expired_and_late_events_cannot_recover_motion(self):
         clock = Mock(return_value=0)
@@ -372,7 +410,7 @@ class SchedulingTests(Harness):
         try:
             first = self.submit(raw("motion_control", [gesture()]))
             self.assertTrue(entered.wait(2))
-            second = self.submit(raw("motion_control", [gesture("headshake")]))
+            second = self.submit(raw("motion_control", [gesture("shake")]))
             full = self.submit(raw("motion_control", [gesture()]))
             self.assertEqual(full.status, "rejected")
         finally:
@@ -601,8 +639,9 @@ class RuntimeTests(Harness):
             sounddevice.rec.return_value.tobytes.return_value = b"\x00\x00" * 16000
             asr.return_value.transcribe.return_value = "Could you nod?"
             llm.return_value.decide.side_effect = (raw("motion_control", [gesture()]), raw())
-            self.assertEqual(main(["ai", "--dry-run", "--device", "0", "--duration", "1"]), 0)
-            self.assertEqual(main(["chat", "--dry-run"]), 0)
+            self.assertEqual(main(["ai", "--dry-run", "--device", "0", "--duration", "1",
+                                   "--no-streaming-asr", "--no-streaming-tts"]), 0)
+            self.assertEqual(main(["chat", "--dry-run", "--no-streaming-tts"]), 0)
             self.assertIn('"intent": "conversation"', output.getvalue())
             connect.assert_not_called()
             keywords.assert_not_called()
@@ -616,7 +655,8 @@ class RuntimeTests(Harness):
     def test_physical_cli_authenticates_before_connecting_and_cleans_up_holding(self):
         robot = Mock()
         robot.bus.is_connected = True
-        args = ["ai", "--enable-motion", "--id", "test", "--port", "mock", "--profile", "test.json"]
+        args = ["ai", "--enable-motion", "--id", "test", "--port", "mock", "--profile", "test.json",
+                "--no-streaming-asr", "--no-streaming-tts"]
         with patch("lelamp.demo.connect_robot", return_value=robot) as connect, \
              patch("lelamp.ai_runtime.LLMClient.from_env"), patch("lelamp.ai_runtime.BailianASR"), \
              patch("lelamp.ai_runtime.tts_from_env", return_value=None), \

@@ -98,6 +98,11 @@ def parser():
     for flag, description in (
         ("vad", "End recording after local voice activity detection"),
         ("streaming-asr", "Send PCM to Qwen ASR as it is captured"),
+        ("streaming-llm", "Read typed behavior events from the LLM as they arrive"),
+        ("action-first", "Dispatch the decision before the LLM completes the reply"),
+        ("incremental-tts", "Start synthesis after the first complete speech event"),
+        ("fast-path", "Route exact local light and motion commands without the LLM"),
+        ("reflex", "Show local listening and thinking feedback in the terminal"),
         ("streaming-tts", "Play Qwen TTS PCM as it arrives"),
         ("reuse-audio", "Reuse stopped input and streaming output device handles"),
         ("motion-cache", "Cache validated recording data for authorized physical motion"),
@@ -125,7 +130,9 @@ def main(argv=None):
         return run_cli(args, p, connect_robot)
     if (args.enable_motion or args.debug_ai or args.benchmark
             or any(option is not None for option in (args.vad, args.streaming_asr, args.streaming_tts,
-                                                    args.reuse_audio, args.motion_cache))):
+                                                    args.reuse_audio, args.motion_cache, args.streaming_llm,
+                                                    args.action_first, args.incremental_tts, args.fast_path,
+                                                    args.reflex))):
         p.error("AI pipeline options require chat or ai mode")
     args.source = args.source or ("recording" if args.mode in ("voice", "commands") else "generated")
     if args.mode == "commands":

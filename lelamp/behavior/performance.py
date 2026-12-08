@@ -17,11 +17,16 @@ METRICS = {
     "endpoint_latency_ms": ("speech_ended", "endpoint_detected"),
     "asr_final_latency_ms": ("recording_ended", "asr_final"),
     "asr_total_ms": ("asr_requested", "asr_final"),
+    "asr_release_delay_ms": ("asr_final", "asr_released"),
     "audio_after_capture_ms": ("recording_ended", "tts_first_output"),
     "motion_after_capture_ms": ("recording_ended", "motion_first_command"),
     "trajectory_preparation_ms": ("trajectory_started", "motion_prepared"),
     "recording_adaptation_ms": ("adaptation_started", "adaptation_finished"),
     "llm_total_ms": ("llm_requested", "llm_returned"),
+    "llm_ttft_ms": ("llm_requested", "llm_first_token"),
+    "action_decision_latency_ms": ("llm_requested", "action_decision_received"),
+    "action_validation_latency_ms": ("validation_started", "validation_finished"),
+    "decision_dispatch_latency_ms": ("action_decision_received", "dispatched"),
     "dispatch_latency_ms": ("llm_returned", "dispatched"),
     "motion_queue_ms": ("motion_submitted", "motion_started"),
     "motion_preparation_ms": ("motion_started", "motion_prepared"),
@@ -29,6 +34,11 @@ METRICS = {
     "tts_ttfa_ms": ("tts_requested", "tts_first_pcm"),
     "first_motion_command_latency_ms": ("speech_ended", "motion_first_command"),
     "first_audio_output_latency_ms": ("speech_ended", "tts_first_output"),
+    "listening_reflex_ms": ("interaction_listening", "reflex_listening"),
+    "thinking_reflex_ms": ("interaction_thinking", "reflex_thinking"),
+    "generation_cancel_latency_ms": ("cancel_requested", "generation_cancelled"),
+    "motion_cancel_latency_ms": ("cancel_requested", "motion_cancelled"),
+    "speech_cancel_latency_ms": ("cancel_requested", "tts_cancelled"),
 }
 
 
@@ -53,7 +63,7 @@ class Trace:
             counts = self.counts.copy()
 
         def elapsed(start, end):
-            if start in events and end in events:
+            if start in events and end in events and events[end] >= events[start]:
                 return round((events[end] - events[start]) * 1000, 3)
             return None
 
@@ -83,7 +93,8 @@ def summarize(rows):
                              "mean": round(statistics.fmean(values), 3)}
     failures = sum(row["status"] not in ("accepted", "success")
                    or any(job != "success" for job in row["jobs"])
-                   or bool(row.get("counts", {}).get("tts_queue_skipped")) for row in rows)
+                   or bool(row.get("counts", {}).get("tts_queue_skipped"))
+                   or bool(row.get("counts", {}).get("streaming_speech_unavailable")) for row in rows)
     return {"n": len(rows), "failures": failures, "failure_rate": failures / len(rows) if rows else None,
             "metrics": metrics}
 

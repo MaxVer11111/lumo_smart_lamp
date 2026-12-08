@@ -95,6 +95,12 @@ class RealtimeTTS:
         )
 
     def speak(self, text, cancel, interaction_id):
+        async def segment():
+            yield text
+
+        return self.speak_segments(segment(), cancel, interaction_id)
+
+    def speak_segments(self, segments, cancel, interaction_id):
         if cancel.is_set():
             return False
         import sounddevice as sd
@@ -104,7 +110,7 @@ class RealtimeTTS:
         self._playback = playback
         completed = False
         try:
-            asyncio.run(cancellable(self._stream_speech(text, playback, trace), cancel.is_set))
+            asyncio.run(cancellable(self._stream_speech(segments, playback, trace), cancel.is_set))
             completed = True
             return True
         except RealtimeCancelled:
@@ -150,7 +156,7 @@ class RealtimeTTS:
     def _finished(self):
         self._playback.drained.set()
 
-    async def _stream_speech(self, text, playback, trace):
+    async def _stream_speech(self, segments, playback, trace):
         started = False
 
         def start_if_ready(force=False):
@@ -172,6 +178,11 @@ class RealtimeTTS:
                         start_if_ready()
                         return
 
+        # A lane is reserved as soon as its first segment arrives. Open the
+        # WebSocket after dequeuing it so an aborted empty turn does no I/O.
+        first = await anext(segments, None)
+        if first is None:
+            return
         if trace:
             trace.mark("tts_requested")
         async with connection(self.url, self.key, self.connect_timeout) as ws:
@@ -180,43 +191,13 @@ class RealtimeTTS:
                     "voice": self.voice, "mode": "commit", "response_format": "pcm",
                     "sample_rate": SAMPLE_RATE})
                 await wait_for_event(ws, "session.updated")
-                await send(ws, "input_text_buffer.append", text=text)
-                await send(ws, "input_text_buffer.commit")
-            tail = b""
-            pcm_received = False
-            while True:
+            text = first
+            while text is not None:
+                await self._synthesize(ws, text, enqueue, trace)
+                start_if_ready(force=True)
                 async with asyncio.timeout(self.timeout):
-                    event = await receive(ws)
-                kind = event.get("type")
-                if kind == "response.audio.delta":
-                    try:
-                        pcm = base64.b64decode(event["delta"], validate=True)
-                    except (KeyError, ValueError, TypeError):
-                        raise RealtimeError("DashScope returned malformed PCM data") from None
-                    if len(pcm) % 2:
-                        raise RealtimeError("DashScope returned a partial PCM16 sample")
-                    if not pcm:
-                        continue
-                    if not pcm_received and trace:
-                        trace.mark("tts_first_pcm")
-                    pcm_received = True
-                    data = tail + pcm
-                    end = len(data) // BLOCK_BYTES * BLOCK_BYTES
-                    for offset in range(0, end, BLOCK_BYTES):
-                        await enqueue(data[offset:offset + BLOCK_BYTES])
-                    tail = data[end:]
-                elif kind == "response.done":
-                    response = event.get("response")
-                    if not pcm_received or not isinstance(response, dict) or response.get("status") != "completed":
-                        raise RealtimeError("DashScope did not complete speech synthesis")
-                    break
-                elif kind == "session.finished":
-                    raise RealtimeError("DashScope ended before completing speech synthesis")
-
-            if tail:
-                await enqueue(tail.ljust(BLOCK_BYTES, b"\x00"))
+                    text = await anext(segments, None)
             playback.eof.set()
-            start_if_ready(force=True)
             async with asyncio.timeout(self.timeout):
                 await send(ws, "session.finish")
                 await wait_for_event(ws, "session.finished")
@@ -231,6 +212,43 @@ class RealtimeTTS:
         self._stream.stop()
         if trace:
             trace.mark("tts_playback_completed")
+
+    async def _synthesize(self, ws, text, enqueue, trace):
+        async with asyncio.timeout(self.timeout):
+            await send(ws, "input_text_buffer.append", text=text)
+            await send(ws, "input_text_buffer.commit")
+        tail = b""
+        pcm_received = False
+        while True:
+            async with asyncio.timeout(self.timeout):
+                event = await receive(ws)
+            kind = event.get("type")
+            if kind == "response.audio.delta":
+                try:
+                    pcm = base64.b64decode(event["delta"], validate=True)
+                except (KeyError, ValueError, TypeError):
+                    raise RealtimeError("DashScope returned malformed PCM data") from None
+                if len(pcm) % 2:
+                    raise RealtimeError("DashScope returned a partial PCM16 sample")
+                if not pcm:
+                    continue
+                if not pcm_received and trace:
+                    trace.mark("tts_first_pcm")
+                pcm_received = True
+                data = tail + pcm
+                end = len(data) // BLOCK_BYTES * BLOCK_BYTES
+                for offset in range(0, end, BLOCK_BYTES):
+                    await enqueue(data[offset:offset + BLOCK_BYTES])
+                tail = data[end:]
+            elif kind == "response.done":
+                response = event.get("response")
+                if not pcm_received or not isinstance(response, dict) or response.get("status") != "completed":
+                    raise RealtimeError("DashScope did not complete speech synthesis")
+                if tail:
+                    await enqueue(tail.ljust(BLOCK_BYTES, b"\x00"))
+                return
+            elif kind == "session.finished":
+                raise RealtimeError("DashScope ended before completing speech synthesis")
 
     def close(self):
         stream, self._stream = self._stream, None

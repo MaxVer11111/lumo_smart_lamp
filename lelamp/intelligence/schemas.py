@@ -44,10 +44,10 @@ class BehaviorEvent:
 
     @classmethod
     def parse(cls, raw):
-        try:
-            data = json.loads(raw, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
-        except (TypeError, ValueError, RecursionError):
-            raise InvalidEvent("Expected one valid JSON object with unique fields") from None
+        return cls.from_fields(load_event(raw))
+
+    @classmethod
+    def from_fields(cls, data):
         _require_fields(data, {"intent", "user_emotion", "speech", "actions"})
         intent, emotion, speech, actions = (data[key] for key in ("intent", "user_emotion", "speech", "actions"))
         if intent not in INTENTS or emotion not in EMOTIONS:
@@ -65,6 +65,13 @@ class BehaviorEvent:
         if len(kinds) != len(parsed) or kinds not in ACTION_SETS[intent]:
             raise InvalidEvent("Conflicting actions or intent/action mismatch")
         return cls(intent, emotion, speech, parsed)
+
+
+def load_event(raw):
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
+    except (TypeError, ValueError, RecursionError):
+        raise InvalidEvent("Expected one valid JSON object with unique fields") from None
 
 
 def _unique_fields(pairs):

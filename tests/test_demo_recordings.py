@@ -53,6 +53,17 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(len(frames), 31)
         self.assert_limits_and_speeds(frames)
 
+    def test_numbered_recording_maps_positions_in_motor_id_order(self):
+        (self.root / "sample.csv").write_text(
+            "time,joint1,joint2,joint3,joint4,joint5\n0,25,26,27,28,29\n1,26,28,30,32,34\n"
+        )
+        frames, info = adapt_recording(self.profile, "sample", scale=1)
+        self.assertEqual(info["source_seconds"], 1)
+        self.assertEqual(frames[-1], {
+            joint: self.profile.neutral[joint] + delta for delta, joint in enumerate(JOINTS, start=1)
+        })
+        self.assert_limits_and_speeds(frames)
+
     def test_position_margin_and_return_to_neutral(self):
         self.profile.speeds = dict.fromkeys(JOINTS, 10000)
         self.write(values=(0, 100, 100, 50))

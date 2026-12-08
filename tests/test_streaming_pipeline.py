@@ -196,7 +196,9 @@ class ASRTests(unittest.TestCase):
                     if scenario == "conflicting-final":
                         final = "Nod."
                     ws.push(TRANSCRIPTION + "completed", transcript=final, **fields)
-                    if scenario == "missing-finish":
+                    if scenario == "early-final":
+                        pass
+                    elif scenario == "missing-finish":
                         ws.events.put_nowait(ConnectionError("closed"))
                     else:
                         ws.push("session.finished")
@@ -266,6 +268,22 @@ class ASRTests(unittest.TestCase):
                 self.motion.play.assert_not_called()
         self.assertEqual(len(self.sessions), len(invalid))
 
+    def test_early_final_requires_matching_commit_and_starts_before_session_closes(self):
+        self.runtime.asr.early_final = True
+
+        def decide(*_):
+            self.assertFalse(self.session_closed.is_set())
+            return raw(speech="")
+
+        self.llm.decide.side_effect = decide
+        self.assertEqual(self.run_turn("early-final").status, "success")
+        self.llm.decide.assert_called_once()
+
+    def test_early_final_does_not_release_unmatched_item(self):
+        self.runtime.asr.early_final = True
+        self.assertEqual(self.run_turn("other-item").status, "rejected")
+        self.llm.decide.assert_not_called()
+
 
 class FakeSpeaker:
     class CallbackStop(Exception):
@@ -313,6 +331,41 @@ class FakeSpeaker:
 
 
 class TTSTests(unittest.TestCase):
+    def test_multiple_segments_share_one_websocket_and_play_in_order(self):
+        speaker = FakeSpeaker()
+        frames = [b"\x02\x00" * BLOCK_FRAMES * 2, b"\x04\x00" * BLOCK_FRAMES * 2]
+        sessions = []
+        sent = []
+
+        async def protocol(ws, event):
+            if event["type"] == "input_text_buffer.append":
+                sent.append(event["text"])
+            elif event["type"] == "input_text_buffer.commit":
+                ws.push("response.audio.delta", delta=base64.b64encode(frames[len(sent) - 1]).decode())
+                ws.push("response.done", response={"status": "completed"})
+            elif event["type"] == "session.finish":
+                ws.push("session.finished")
+
+        @asynccontextmanager
+        async def connection(*args):
+            sessions.append(FakeSession(protocol))
+            yield sessions[-1]
+
+        async def segments():
+            yield "First."
+            async with asyncio.timeout(1):
+                while not any(any(block) for block in speaker.written):
+                    await asyncio.sleep(.01)
+            yield "Second."
+
+        tts = RealtimeTTS("wss://fake", "test", "voice", None, initial_ms=20, max_ms=40)
+        with patch.dict("sys.modules", sounddevice=speaker), \
+             patch("lelamp.audio.realtime_tts.connection", connection):
+            self.assertTrue(tts.speak_segments(segments(), threading.Event(), "id"))
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sent, ["First.", "Second."])
+        self.assertEqual(b"".join(block for block in speaker.written if any(block)), b"".join(frames))
+
     def connection(self, audio, speaker, *, scenario="success"):
         async def protocol(ws, event):
             if event["type"] == "input_text_buffer.commit":

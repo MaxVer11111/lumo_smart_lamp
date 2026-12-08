@@ -4,6 +4,7 @@ import asyncio
 import base64
 import logging
 import os
+import time
 from contextlib import contextmanager
 from queue import Empty, Full, Queue
 from threading import Event, Thread
@@ -11,7 +12,7 @@ from threading import Event, Thread
 from .capture import RATE
 from .realtime import (RealtimeError, cancellable, connection, endpoint, receive, send,
                        timeout_from_env, wait_for_event)
-from ..ai_config import redact_secrets
+from ..ai_config import env_flag, redact_secrets
 from ..demo_speech import ASRServiceError
 
 logger = logging.getLogger(__name__)
@@ -19,7 +20,8 @@ TRANSCRIPTION = "conversation.item.input_audio_transcription."
 
 
 class RealtimeASR:
-    def __init__(self, url, key, *, language="en", chunk_ms=40, connect_timeout=10, final_timeout=5):
+    def __init__(self, url, key, *, language="en", chunk_ms=40, connect_timeout=10, final_timeout=5,
+                 early_final=False):
         if not key:
             raise ValueError("Realtime ASR requires DASHSCOPE_API_KEY")
         if not 10 <= chunk_ms <= 200:
@@ -27,6 +29,7 @@ class RealtimeASR:
         self.url, self.key, self.language = url, key, language
         self.chunk_bytes = chunk_ms * RATE * 2 // 1000
         self.connect_timeout, self.final_timeout = connect_timeout, final_timeout
+        self.early_final = early_final
 
     @classmethod
     def from_env(cls):
@@ -38,6 +41,7 @@ class RealtimeASR:
             chunk_ms=int(os.getenv("ASR_CHUNK_MS", "40")),
             connect_timeout=timeout_from_env("ASR_CONNECT_TIMEOUT", 10),
             final_timeout=timeout_from_env("ASR_FINAL_TIMEOUT", 5),
+            early_final=env_flag("ASR_EARLY_FINAL_ENABLED"),
         )
 
     @contextmanager
@@ -56,8 +60,9 @@ class _Utterance:
         self.provider, self.ticket = provider, ticket
         self.frames = Queue(maxsize=12000 // frame_ms)
         self.sealed, self.done, self.cancel = Event(), Event(), Event()
+        self.final_ready = Event()
         self.commit_requested = self.finish_requested = False
-        self.error = self.transcript = None
+        self.error = self.transcript = self.early_transcript = None
         self.worker = Thread(target=self._run, name="lumo-asr")
 
     def _cancelled(self):
@@ -79,10 +84,13 @@ class _Utterance:
     def final(self):
         self.check()
         self.sealed.set()
-        if not self.done.wait(self.provider.final_timeout):
-            raise ASRServiceError("Realtime ASR final transcription timed out")
+        deadline = time.monotonic() + self.provider.final_timeout
+        while not self.final_ready.wait(max(0, min(.025, deadline - time.monotonic()))):
+            self.check()
+            if time.monotonic() >= deadline:
+                raise ASRServiceError("Realtime ASR final transcription timed out")
         self.check()
-        return self.transcript
+        return self.transcript or self.early_transcript
 
     def _run(self):
         try:
@@ -93,6 +101,7 @@ class _Utterance:
             self.error = "Realtime ASR session failed"
         finally:
             self.done.set()
+            self.final_ready.set()
 
     async def _recognize(self):
         provider = self.provider
@@ -112,7 +121,8 @@ class _Utterance:
                 done, _ = await asyncio.wait((sender, receiver), return_when=asyncio.FIRST_COMPLETED)
                 if sender in done:
                     sender.result()
-                    return await receiver
+                    async with asyncio.timeout(provider.final_timeout):
+                        return await receiver
                 transcript = receiver.result()
                 await sender
                 return transcript
@@ -144,7 +154,7 @@ class _Utterance:
         await send(ws, "session.finish")
 
     async def _read(self, ws):
-        item_id = transcript = None
+        item_id = transcript = commit_id = final_id = None
         while True:
             event = await receive(ws)
             kind = event.get("type")
@@ -170,15 +180,20 @@ class _Utterance:
                     self.ticket.trace.mark("asr_committed")
                     if not received_id:
                         self.ticket.trace.increment("asr_commit_without_item_id")
-                    continue
-
-                final = event.get("transcript")
-                if not isinstance(final, str) or not final.strip():
-                    raise RealtimeError("Realtime ASR returned an empty or invalid final transcript")
-                if transcript is not None and transcript != final:
-                    raise RealtimeError("Realtime ASR returned conflicting final transcripts for one capture")
-                transcript = final
-                self.ticket.trace.mark("asr_final")
+                    commit_id = received_id or commit_id
+                else:
+                    final = event.get("transcript")
+                    if not isinstance(final, str) or not final.strip():
+                        raise RealtimeError("Realtime ASR returned an empty or invalid final transcript")
+                    if transcript is not None and transcript != final:
+                        raise RealtimeError("Realtime ASR returned conflicting final transcripts for one capture")
+                    transcript = final
+                    final_id = received_id or final_id
+                    self.ticket.trace.mark("asr_final")
+                if self.provider.early_final and commit_id and commit_id == final_id:
+                    self.early_transcript = transcript
+                    self.ticket.trace.mark("asr_final_released_early")
+                    self.final_ready.set()
             elif kind == TRANSCRIPTION + "failed":
                 raise RealtimeError("DashScope could not recognize the utterance")
             elif kind == "session.finished":

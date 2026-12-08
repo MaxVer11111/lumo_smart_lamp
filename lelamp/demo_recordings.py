@@ -4,6 +4,7 @@ import bisect
 import csv
 import hashlib
 import io
+import json
 import math
 from collections import OrderedDict
 from pathlib import Path
@@ -12,7 +13,10 @@ from .behavior.performance import mark
 from .demo_motion import JOINTS
 
 RECORDINGS_DIR = Path(__file__).parent / "recordings"
-AI_MOTION_DIR = RECORDINGS_DIR
+AI_MOTION_DIR = RECORDINGS_DIR/ "motions"
+MOTION_REGISTRY = RECORDINGS_DIR / "motion_registry.json"
+NUMBERED_HEADER = ["time", "joint1", "joint2", "joint3", "joint4", "joint5"]
+RECORDING_HEADER = ["timestamp", *JOINTS]
 VOICE_RECORDINGS = {name: name for name in (
     "nod", "headshake", "curious", "excited", "happy_wiggle", "sad",
     "scanning", "shock", "shy", "wake_up", "idle",
@@ -23,6 +27,36 @@ VOICE_RECORDINGS["greet"] = "happy_wiggle"
 def available_recordings(recordings_dir=None):
     folder = RECORDINGS_DIR if recordings_dir is None else recordings_dir
     return sorted(p.stem for p in folder.glob("*.csv"))
+
+
+def load_preview_motions(registry_path=None):
+    """Validate the preview library against its manifest."""
+    path = registry_path or MOTION_REGISTRY
+    registry = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(registry, dict) or not registry:
+        raise ValueError("Motion preview registry must be a nonempty object")
+    for name, entry in registry.items():
+        filename = f"motions/{name}.csv"
+        if not name.isidentifier() or not isinstance(entry, dict) or entry.get("file") != filename:
+            raise ValueError(f"Invalid preview recording entry for {name}")
+        duration, fps = entry.get("duration"), entry.get("fps")
+        if any(type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+               for value in (duration, fps)):
+            raise ValueError(f"Invalid preview duration or frame rate for {name}")
+        with (path.parent / filename).open(encoding="utf-8", newline="") as source:
+            reader = csv.reader(source)
+            if next(reader, None) != NUMBERED_HEADER:
+                raise ValueError(f"Invalid preview CSV header for {name}")
+            frame_count = 0
+            for index, row in enumerate(reader):
+                frame = [float(value) for value in row]
+                if (len(frame) != 6 or not all(math.isfinite(value) for value in frame)
+                        or not math.isclose(frame[0], index / fps, rel_tol=0, abs_tol=1e-6)):
+                    raise ValueError(f"Invalid preview frame {index} for {name}")
+                frame_count += 1
+            if frame_count < 2 or not math.isclose((frame_count - 1) / fps, duration, abs_tol=1e-6):
+                raise ValueError(f"Preview duration does not match the CSV for {name}")
+    return registry
 
 
 class RecordingCache:
@@ -82,10 +116,15 @@ def adapt_recording(profile, name, scale=0.25, fps=30, *, expected_sha256=None, 
 
 def _adapt_csv(raw, profile, name, scale, fps):
     with io.StringIO(raw.decode("utf-8"), newline="") as source:
-        reader = csv.DictReader(source)
-        if set(reader.fieldnames or ()) != {"timestamp", *JOINTS}:
-            raise ValueError("Recording must contain timestamp and exactly five joint columns")
-        rows = [{key: float(value) for key, value in row.items()} for row in reader]
+        reader = csv.reader(source)
+        columns = next(reader, [])
+        if columns == NUMBERED_HEADER:
+            # Numbered positions use the same normalized units and follow motor ID order.
+            columns = RECORDING_HEADER
+        if len(columns) != len(RECORDING_HEADER) or set(columns) != set(RECORDING_HEADER):
+            raise ValueError("Recording must contain a timestamp and exactly five joint columns")
+        rows = [{key: float(value) for key, value in zip(columns, row, strict=True)}
+                for row in reader if row]
     if len(rows) < 2 or any(not math.isfinite(v) for row in rows for v in row.values()):
         raise ValueError("Recording requires at least two finite frames")
     times = [row["timestamp"] - rows[0]["timestamp"] for row in rows]
@@ -132,3 +171,34 @@ def recording_trajectory(profile, start, name, scale=0.25, fps=30, *, expected_s
     intro = profile.trajectory(start, "", fps, targets=[profile.neutral])
     outro = profile.trajectory(frames[-1], "", fps, targets=[profile.neutral])
     return intro + frames[1:] + outro[1:], info
+def load_adapted_actions(csv_path):
+    """
+    自适应读取 CSV 动作文件，自动兼容 joint1..joint5 与 *.pos 两类格式。
+    返回: list of dict，每个 dict 都是 send_action 可以直接识别的 { 'base_yaw.pos': ..., ... }
+    """
+    import csv
+    with open(csv_path, mode="r", encoding="utf-8", newline="") as f:
+        reader = csv.reader(f)
+        header = next(reader, [])
+        if not header:
+            return []
+        
+        # 如果是 joint1..joint5 格式，自动对齐转换为 5 个硬件舵机名
+        if header == NUMBERED_HEADER or header[0] == "time":
+            field_map = dict(zip(NUMBERED_HEADER[1:], JOINTS))
+            actions = []
+            for row in reader:
+                if not row or len(row) < 6:
+                    continue
+                # 提取 joint1..joint5 并映射为 *.pos
+                actions.append({field_map[k]: float(v) for k, v in zip(NUMBERED_HEADER[1:], row[1:])})
+            return actions
+        
+        # 如果本来就是 *.pos 格式
+        col_names = header[1:]
+        actions = []
+        for row in reader:
+            if not row:
+                continue
+            actions.append({k: float(v) for k, v in zip(col_names, row[1:]) if k.endswith(".pos")})
+        return actions
