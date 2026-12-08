@@ -119,6 +119,6 @@ class CapabilityRegistry:
         lighting = None
         if self.lighting is not None and lighting_ready:
             lighting = {"simulated": self.lighting.simulated, "operations": LIGHT_OPERATIONS,
-                        **self.lighting.state()}
+                        "mode": self.lighting.mode, **self.lighting.state()}
         return {"motion_simulated": self.simulated, "motions": motions,
                 "lighting": lighting, "tts": self.tts_mode, "stop": True}

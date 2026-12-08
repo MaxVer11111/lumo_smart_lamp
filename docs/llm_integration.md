@@ -84,15 +84,25 @@ uv sync --extra hardware
 sudo uv run --extra hardware -m lelamp.lighting.ws2812 --on
 sudo uv run --extra hardware -m lelamp.lighting.ws2812 --off
 sudo uv run --extra hardware -m lelamp.lighting.ws2812 --brightness 30
+sudo uv run --extra hardware -m lelamp.lighting.ws2812 --mode reading
+sudo uv run --extra hardware -m lelamp.lighting.ws2812 --mode night
+sudo uv run --extra hardware -m lelamp.lighting.ws2812 --color 255,80,0 --brightness 40
 ```
+
+三种模式各自有亮度与颜色：`default` 为暖白 65、`reading` 为冷白 85、`night` 为
+琥珀 12。开灯、关灯、调亮度和切模式默认走 `LED_FADE_SECONDS=0.3` 秒渐变；关灯保留
+记忆亮度，下次开灯恢复同一模式和颜色。`LED_COLOR`、`LED_READING_COLOR`、
+`LED_NIGHT_COLOR` 可分别覆盖颜色。
 
 LED 在进程退出后保持最后一帧，因此 `--on` 会保持点亮，`--off` 会保持熄灭。
 
-也可以跑一个自动闪烁测试，默认亮 2 秒、灭 1 秒、重复 3 次，最后保持熄灭：
+也可以跑一个自动测试，默认亮 2 秒、灭 1 秒、重复 3 次，最后保持熄灭；加 `--modes`
+会再依次展示三种模式：
 
 ```bash
 sudo uv run --extra hardware -m lelamp.test.test_led_onoff
 sudo uv run --extra hardware -m lelamp.test.test_led_onoff --brightness 20 --cycles 5
+sudo uv run --extra hardware -m lelamp.test.test_led_onoff --modes
 
 # 在普通电脑上只验证流程，不导入硬件驱动
 uv run -m lelamp.test.test_led_onoff --dry-run
@@ -113,8 +123,12 @@ sudo uv run -m lelamp.demo chat
 输入 “turn on the light”“turn it off”“set brightness to 30” 等，模型返回的
 `turn_on`、`turn_off`、`set_brightness`、`increase_brightness`、
 `decrease_brightness`、`reading_mode` 和 `night_mode` 都会作用到该点阵。`turn_off`
-保留设定亮度，下次 `turn_on` 恢复。`LED_COUNT`、`LED_PIN`、`LED_COLOR` 等可在
-`.env` 中覆盖，也可以给 `lelamp.lighting.ws2812.main` 传 `--count` 和 `--pin`。
+保留设定亮度、模式和颜色，下次 `turn_on` 恢复；当前模式也会写入模型的灯光状态。
+`LED_COUNT`、`LED_PIN`、`LED_COLOR`、`LED_GAMMA`、`LED_FADE_SECONDS` 等可在
+`.env` 中覆盖，也可以给 `lelamp.lighting.ws2812.main` 传 `--count`、`--pin` 和
+`--fade-seconds`。`LED_GAMMA` 默认 1.0（线性）；在实灯上确认后可以试 2.0–2.2，
+低亮度段会更细腻，但整体会变暗，需要同步调整 `LED_MAX_BRIGHTNESS`。
+
 之后要画二维图案时，需要先确认 8x8 点阵的接线顺序（逐行还是蛇形）；开关和纯色不需要。
 
 ## 本机动作授权
