@@ -30,6 +30,8 @@ METRICS = {
     "dispatch_latency_ms": ("llm_returned", "dispatched"),
     "motion_queue_ms": ("motion_submitted", "motion_started"),
     "motion_preparation_ms": ("motion_started", "motion_prepared"),
+    "expression_light_start_delay_ms": ("expression_motion_first_frame", "expression_lighting_applied"),
+    "expression_light_restore_delay_ms": ("expression_motion_finished", "expression_lighting_restored"),
     "tts_queue_ms": ("tts_submitted", "tts_started"),
     "tts_ttfa_ms": ("tts_requested", "tts_first_pcm"),
     "first_motion_command_latency_ms": ("speech_ended", "motion_first_command"),

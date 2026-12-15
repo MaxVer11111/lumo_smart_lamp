@@ -1,6 +1,7 @@
 """Validate the entire event before constructing any executable job."""
 
 from ..intelligence.schemas import BehaviorEvent, InvalidEvent
+from .expressions import EXPRESSION_PRESETS, ExpressionPlayback
 from .manager import DispatchResult, Job, Priority
 
 
@@ -30,6 +31,13 @@ class CommandDispatcher:
                     raise UnsupportedAction("Motion is unavailable for that kind of interaction")
             if action.type == "lighting" and (self.registry.lighting is None or not lighting_ready):
                 raise UnsupportedAction("Lighting is unavailable")
+            if action.type == "expression":
+                preset = EXPRESSION_PRESETS.get(action.name)
+                if preset is None:
+                    raise InvalidEvent("Unregistered expression preset")
+                if not self.registry.expression_motion(
+                        preset, motion_ready=motion_ready, lighting_ready=lighting_ready):
+                    raise UnsupportedAction("Expression preset is unavailable or lacks local authorization")
         return event
 
     def dispatch(self, ticket, raw):
@@ -65,12 +73,22 @@ class CommandDispatcher:
             elif action.type == "lighting":
 
                 def light(cancel, action=action):
-                    if cancel.is_set():
-                        return False
-                    self.lighting.execute(action.operation, action.value)
-                    return True
+                    return self.lighting.execute(action.operation, action.value, cancel=cancel)
 
                 jobs.append(Job(ticket, "lighting", action.operation, priority, light))
+            elif action.type == "expression":
+                preset = EXPRESSION_PRESETS[action.name]
+                playback = ExpressionPlayback(preset)
+                capability = self.registry.motions[preset.motion]
+
+                def express_motion(cancel):
+                    return playback.play_motion(self.motion, capability, cancel)
+
+                def express_lighting(cancel):
+                    return playback.play_lighting(self.lighting, cancel)
+
+                jobs.extend((Job(ticket, "motion", action.name, priority, express_motion, group=playback),
+                             Job(ticket, "lighting", action.name, priority, express_lighting, group=playback)))
         if self.tts and event.speech.strip():
             def speak(cancel):
                 if cancel.is_set():

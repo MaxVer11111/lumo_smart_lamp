@@ -31,7 +31,7 @@
 | LLM 兼容 | 非流式模式支持 `LLM_RESPONSE_FORMAT=text` 或 `json_object`。流式 NDJSON 使用文本模式。`LLM_TOKEN_PARAMETER` 可设为 `max_tokens`、`max_completion_tokens` 或空值。将 `LLM_TEMPERATURE` 设为空可省略采样温度。整轮模型流超时默认 15 秒，单轮无自动重试。 |
 | ASR | 使用相同地域和工作空间的 `DASHSCOPE_API_KEY` 和 `ASR_BASE_URL`。默认 `ASR_MODEL=qwen3-asr-flash`，保留旧版英文 ASR 参数。中文文本可用同一 LLM 入口，中文录音识别尚未验证。 |
 | TTS | 默认关闭，回复输出到终端。可通过 `TTS_ENABLED=true`、`TTS_PROVIDER=mock` 练习半双工调度。使用 `openai` provider 时填入独立的 `TTS_API_KEY`、`TTS_BASE_URL`、`TTS_MODEL`、`TTS_VOICE`，并可设置 `TTS_DEVICE`、`TTS_TIMEOUT`。OpenAI 兼容端点须返回 24 kHz 单声道 PCM16。百炼 Qwen-Audio-TTS 使用 `TTS_PROVIDER=dashscope`，`TTS_BASE_URL` 填同地域业务空间的 HTTPS `/api/v1` 基地址。项目请求 24 kHz WAV 并交给现有播放器。[Qwen-Audio-TTS HTTP API](https://help.aliyun.com/zh/model-studio/qwen-audio-tts-http-api) |
-| 灯光 | 预演使用 Mock。实体模式只有 `LIGHTING_ENABLED=true` 且通过集成工厂提供经验证的控制器才可用。当前标准 CLI 没有实体 LED 后端。 |
+| 灯光 | 预演使用 Mock。在树莓派上设置 `LIGHTING_ENABLED=true` 并以 root 运行 `chat` 或 `ai`，即可启用 WS2812B 后端。 |
 
 ## 运行
 
@@ -94,7 +94,7 @@ ls /dev/ttyACM* /dev/ttyUSB*
 ```
 
 ```bash
-ASR_LANGUAGE=zh LLM_HISTORY_TURNS=4 \
+ASR_LANGUAGE=en LLM_HISTORY_TURNS=4 \
 uv run --extra vad -m lelamp.demo ai \
   --enable-motion --id mylamp --port /dev/ttyACM0 \
   --profile mylamp-demo.json --device 2 --scale 0.25 \
@@ -104,16 +104,58 @@ uv run --extra vad -m lelamp.demo ai \
   --benchmark --benchmark-label v2-hardware \
   --benchmark-output perf-v2-hardware.jsonl
 ```
+```bash
+sudo env ASR_LANGUAGE=en LIGHTING_ENABLED=true EXPRESSION_PRESETS_ENABLED=true \
+  .venv/bin/python -m lelamp.demo ai \
+  --enable-motion --id mylamp --port /dev/ttyACM0 \
+  --profile mylamp-demo.json --device 2 --scale 0.25 \
+  --vad --streaming-asr --streaming-llm --action-first \
+  --streaming-tts --incremental-tts --no-fast-path --reflex --debug-ai \
+  --benchmark --benchmark-label expression-hardware \
+  --benchmark-output perf-expression-hardware.jsonl
+```
+
 
 1. 支撑灯体并清空灯臂活动范围，按启动提示回车启用舵机。进入录音提示后，再按回车说“请点一下头，再用两句话解释天空为什么是蓝色的。”观察舵机点头并听取扬声器回复。
 2. 等上一轮播放完成后，再按回车说“点头”，验证本地快速路径。终端提示符上的 `/stop` 锁定本地停止，`/resume` 可在设备空闲后解除。
 3. 等最后一轮动作和播放完成后，输入 `q` 退出并将基准记录追加到 `perf-v2-hardware.jsonl`。
 
-标准 `ai` 入口尚未接入实体 WS2812B。可在树莓派上单独验证 LED。
+### 实体 WS2812B 点阵
+
+默认使用 GPIO12 驱动 64 颗 LED。点阵使用独立 5 V 电源并与树莓派共地。先从仓库根目录运行独立测试。
 
 ```bash
-sudo uv run --extra hardware -m lelamp.test.test_led_onoff --brightness 20
+uv sync --extra hardware
+sudo .venv/bin/python -m lelamp.test.test_led_onoff --brightness 20 --modes
+sudo .venv/bin/python -m lelamp.lighting.ws2812 --mode reading
+sudo .venv/bin/python -m lelamp.lighting.ws2812 --color 255,80,0 --brightness 40
+sudo .venv/bin/python -m lelamp.lighting.ws2812 --off
 ```
+
+`--modes` 会在开关循环后依次显示暖白（默认，65%）、冷白（阅读，85%）和琥珀色（夜间，12%），最后熄灭。单次控制命令退出后，点阵会保留最后一帧。
+
+`.env` 可通过 `LED_COLOR`、`LED_READING_COLOR` 和 `LED_NIGHT_COLOR` 覆盖模式颜色，`LED_GAMMA` 默认 1.0（线性），`LED_FADE_SECONDS` 默认 0.3 秒，也可用 `--fade-seconds` 覆盖。同一次会话中，关灯会保留模式、颜色和设定亮度，下次开灯恢复。
+
+#### 只验证 LLM 控制实灯
+
+在 `.env` 配好 `LLM_ENABLED=true`、`LLM_BASE_URL`、`LLM_API_KEY` 和 `LLM_MODEL` 后，从树莓派上的仓库根目录运行：
+
+```bash
+sudo env LIGHTING_ENABLED=true TTS_ENABLED=false .venv/bin/python -m lelamp.demo chat --no-fast-path --no-streaming-tts
+```
+
+此命令用文字输入控制实体 LED，关闭语音播报，并用 `--no-fast-path` 让开关灯指令也经过 LLM。依次输入“开灯”“把亮度调到 30%”“切到夜间模式”“关灯”，观察点阵亮起、调光、变成低亮度琥珀色、熄灭。输入 `/quit` 退出。
+
+### 自主动作和临时灯效
+
+设置 `EXPRESSION_PRESETS_ENABLED=true` 后，LLM 可以为问候、祝贺和安慰选择 `warm_greeting`、`celebrate` 或 `gentle_empathy`。每个预设是 `emotion_expression` 中的一个 `{"type":"expression","name":"warm_greeting"}` 动作。预设在动作首帧发出后临时改变灯光颜色和亮度。灯已关闭时短暂低亮点亮。动作结束或被取消时恢复原颜色、亮度和开关状态。
+
+```bash
+EXPRESSION_PRESETS_ENABLED=true uv run -m lelamp.demo chat --dry-run
+EXPRESSION_PRESETS_ENABLED=true uv run -m lelamp.demo chat --dry-run --streaming-llm
+```
+
+输入“早上好”“我通过面试啦”“我今天有点难过”，查看模型给出的预设名称。实机联调使用下文已校准的 `ai --enable-motion` 入口，同时开启 `LIGHTING_ENABLED=true`，并按本机授权流程为所用录制（`greeting`、`excited`、`empathy`）开启 `allow_autonomous`。加上 `--benchmark` 可查看 `expression_light_start_delay_ms` 和 `expression_light_restore_delay_ms`。以完整播放的实机样本统计两项 P95，首轮目标均为 100 ms 以内。
 
 ### 百炼 ASR 返回 HTTP 400
 
@@ -196,8 +238,19 @@ uv run -m unittest discover -s tests -v
 uv run -m lelamp.intelligence.evaluate --live --verbose
 ```
 
-自动化测试使用 Mock 服务及机器人，包含数据协议、授权、回放、取消竞态、并行调度与完整入口回归。真实模型评估只有显式传入 `--live` 才发送 API 请求，可能产生费用。评估使用 65 条独立的[中英文用例](../lelamp/intelligence/eval_cases.jsonl)，覆盖全部 9 个新版动作、改述、情感、对话、组合指令、否定、引用、缺失上下文、危险字段要求和不可用硬件。
+自动化测试使用 Mock 服务及机器人，包含数据协议、授权、回放、取消竞态、并行调度与完整入口回归。真实模型评估只有显式传入 `--live` 才发送 API 请求，可能产生费用。评估使用 75 条独立的[中英文用例](../lelamp/intelligence/eval_cases.jsonl)，覆盖全部 9 个新版动作、自主动作灯效预设、改述、情感、对话、组合指令、否定、引用、缺失上下文、危险字段要求和不可用硬件。
 
 评估报告给出意图准确率（目标 90%）、动作选择准确率、JSON 协议有效率、无动作样例的误触发率、平均 LLM 耗时和平均端到端耗时。动作按允许的动作集合和指定参数比对。端到端从构建交互计时到 Mock 行为完成，适用于文本链路。误触发率统计模型向无动作样例提出动作的比例，包括被能力校验阻止的可解析事件。API 错误在准确率和有效率中计为失败。真实模型意图准确率、百炼端到端现场语音、真实 TTS 发音和实体 LED 或动作安全均待验证。
 
-已实现的扩展接口可注入兼容语音合成客户端或提供可取消的 `speak()`。灯光可经 `lighting_factory` 初始化带验证输出回调的控制器，模式亮度和渐变时长在本地构造参数配置。先完成输出范围、故障和设备关闭验证，再把后端装入具体机器的运行入口。
+扩展接口可注入兼容语音合成客户端或提供可取消的 `speak()`。灯光也可经 `lighting_factory` 注入适合目标设备的控制器。
+
+
+sudo env HF_LEROBOT_CALIBRATION=/home/lumo/.cache/huggingface/lerobot/calibration \
+  ASR_LANGUAGE=en LIGHTING_ENABLED=true EXPRESSION_PRESETS_ENABLED=true \
+  .venv/bin/python -m lelamp.demo ai \
+  --enable-motion --id mylamp --port /dev/ttyACM0 \
+  --profile mylamp-demo.json --device 2 --scale 0.25 \
+  --vad --streaming-asr --streaming-llm --action-first \
+  --streaming-tts --incremental-tts --no-fast-path --reflex --debug-ai \
+  --benchmark --benchmark-label expression-hardware \
+  --benchmark-output perf-expression-hardware.jsonl

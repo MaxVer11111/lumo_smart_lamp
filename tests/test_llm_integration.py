@@ -294,6 +294,7 @@ class LLMTests(unittest.TestCase):
         self.assertIn('"brightness": 87', prompt)
         self.assertIn("Stateless Interaction", prompt)
         self.assertIn("Use emotion_expression with one autonomous motion for ordinary spoken replies", prompt)
+        self.assertNotIn("expression preset", prompt)
         self.assertNotIn("first_test", prompt)
         json_llm = LLMClient(client=endpoint, model="model", response_format="json_object",
                              token_parameter="max_completion_tokens")
@@ -677,6 +678,18 @@ class RuntimeTests(Harness):
             _disconnect_robot(robot)
         robot.bus.disconnect.assert_called_once_with(disable_torque=True)
 
+    def test_physical_cli_reports_follower_runtime_errors(self):
+        args = ["ai", "--enable-motion", "--id", "test", "--port", "mock", "--profile", "test.json",
+                "--no-streaming-asr", "--no-streaming-tts"]
+        with patch("lelamp.demo.connect_robot", side_effect=RuntimeError("Missing motor IDs: 3")), \
+             patch("lelamp.ai_runtime.LLMClient.from_env"), patch("lelamp.ai_runtime.BailianASR"), \
+             patch("lelamp.ai_runtime.tts_from_env", return_value=None), \
+             patch("lelamp.ai_runtime.env_flag", return_value=False), \
+             patch("lelamp.ai_runtime.MotionProfile.load", return_value=verified_profile()), \
+             patch("builtins.input", return_value=""), self.assertLogs("lelamp.ai_runtime", level="ERROR") as logs:
+            self.assertEqual(main(args), 1)
+        self.assertIn("AI error during follower startup (RuntimeError: Missing motor IDs: 3)", logs.output[0])
+
 
 class DatasetTests(unittest.TestCase):
     def test_all_bilingual_fixtures_round_trip_as_mock_completions(self):
@@ -688,6 +701,8 @@ class DatasetTests(unittest.TestCase):
                 parts = label.split(":")
                 if parts[0] == "motion":
                     actions.append(gesture(parts[1]))
+                elif parts[0] == "expression":
+                    actions.append({"type": "expression", "name": parts[1]})
                 elif parts[0] == "lighting":
                     operation = parts[1]
                     if len(parts) == 3:

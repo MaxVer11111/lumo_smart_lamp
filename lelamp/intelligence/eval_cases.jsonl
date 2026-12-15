@@ -63,3 +63,13 @@
 {"id":"en-42","text":"Please do your thinking gesture.","intents":["motion_control"],"actions":[["motion:thinking"]]}
 {"id":"zh-22","text":"请做一下表示赞同的动作。","intents":["motion_control"],"actions":[["motion:agreement"]]}
 {"id":"en-43","text":"Please play your idle gesture once.","intents":["motion_control"],"actions":[["motion:idle"]]}
+{"id":"en-44","text":"Good morning, LUMO!","intents":["emotion_expression"],"actions":[["expression:warm_greeting"]],"expressions_enabled":true}
+{"id":"en-45","text":"My team just won the championship!","intents":["emotion_expression"],"actions":[["expression:celebrate"]],"expressions_enabled":true}
+{"id":"en-46","text":"I'm having a hard time getting through today.","intents":["emotion_expression"],"actions":[["expression:gentle_empathy"]],"expressions_enabled":true}
+{"id":"en-47","text":"Good news, I got the job. Please don't nod or flash your light.","intents":["no_action","conversation"],"actions":[[]],"expressions_enabled":true}
+{"id":"en-48","text":"Hi there, LUMO. How's your morning?","intents":["emotion_expression"],"actions":[["motion:greeting"],["motion:nod"]],"expressions_enabled":true,"no_lighting":true}
+{"id":"zh-23","text":"嗨，LUMO，早上好！","intents":["emotion_expression"],"actions":[["expression:warm_greeting"]],"expressions_enabled":true}
+{"id":"zh-24","text":"太棒了，我通过面试啦！","intents":["emotion_expression"],"actions":[["expression:celebrate"]],"expressions_enabled":true}
+{"id":"zh-25","text":"我今天心里很难受。","intents":["emotion_expression"],"actions":[["expression:gentle_empathy"]],"expressions_enabled":true}
+{"id":"zh-26","text":"早上好，别点头，也别亮灯。","intents":["no_action","conversation"],"actions":[[]],"expressions_enabled":true}
+{"id":"zh-27","text":"我的比赛拿到第一名了！","intents":["emotion_expression"],"actions":[["motion:excited"]],"expressions_enabled":true,"no_lighting":true}

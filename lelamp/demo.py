@@ -18,12 +18,15 @@ def connect_robot(lamp_id, port, profile=None, *, hold_on_error=False):
     from .follower import LeLampFollower, LeLampFollowerConfig
     robot = LeLampFollower(LeLampFollowerConfig(id=lamp_id, port=port))
     if not robot.calibration:
-        raise RuntimeError("No follower calibration; run lelamp.calibrate --follower-only first")
+        raise RuntimeError(
+            f"No follower calibration loaded from {robot.calibration_fpath}. "
+            "Set HF_LEROBOT_CALIBRATION to the existing calibration root or calibrate a new lamp first."
+        )
     try:
         # Bus-only connection does not configure or enable motors.
         robot.bus.connect()
         if not robot.is_calibrated:
-            raise RuntimeError("Motor calibration does not match the follower calibration file")
+            raise RuntimeError(f"Motor calibration does not match {robot.calibration_fpath}")
         if profile:
             if lamp_id != profile.data["lamp_id"] or calibration_digest(robot.calibration) != profile.data["calibration_sha256"]:
                 raise ValueError("Motion profile does not match this lamp and calibration")

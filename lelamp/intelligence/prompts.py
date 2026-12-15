@@ -7,9 +7,31 @@ SYSTEM_PROMPT = Path(__file__).with_name("system_prompt.md").read_text(encoding=
 
 
 def system_prompt(capabilities, *, streaming=False, history=False):
+    expressions = capabilities.get("expressions", ())
     schema = response_schema([motion["name"] for motion in capabilities["motions"]],
-                             capabilities["lighting"] is not None)
+                             capabilities["lighting"] is not None,
+                             [expression["name"] for expression in expressions])
+    expression_guidance = (
+        "Use emotion_expression with one autonomous motion for ordinary spoken replies, including factual answers. "
+    )
     persona = SYSTEM_PROMPT
+    if expressions:
+        persona = persona.replace(
+            "with exactly one registered motion.",
+            "with one registered motion or one available autonomous expression preset.",
+        ).replace(
+            "include exactly one motion action.",
+            "include exactly one motion or expression action.",
+        )
+        expression_guidance = (
+            "For warm greetings, good news, or gentle reassurance in LUMO's own reply, prefer an available "
+            "expression preset that matches LUMO's tone. Use emotion_expression with the sole action "
+            '{"type":"expression","name":"<available name>"}. '
+            "Expression presets are for autonomous replies. For explicit motion or lighting commands, "
+            "use the corresponding control actions. Use no expression preset if the user asks for quiet, "
+            "stillness, or to avoid movement or lighting. "
+            "For other ordinary spoken replies, use emotion_expression with one autonomous motion. "
+        )
     if history:
         start = persona.index("### Stateless Interaction")
         end = persona.index("### Behavioral Principles", start)
@@ -34,7 +56,7 @@ def system_prompt(capabilities, *, streaming=False, history=False):
         schema["required"].append("type")
     return (
         f"{persona}\n"
-        "Use emotion_expression with one autonomous motion for ordinary spoken replies, including factual answers. "
+        f"{expression_guidance}"
         "For a lighting request with an autonomous gesture, use emotion_expression with one lighting and one motion action. "
         "Use light_control for lighting alone. Use motion_control for a commanded motion and combined_control "
         "when the user explicitly commands both motion and lighting. "

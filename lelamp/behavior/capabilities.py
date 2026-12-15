@@ -8,6 +8,7 @@ from ..demo_recordings import (
     AI_MOTION_DIR, VOICE_RECORDINGS, available_recordings, load_preview_motions, recording_trajectory,
 )
 from ..intelligence.schemas import LIGHT_OPERATIONS
+from .expressions import EXPRESSION_PRESETS
 
 MOTION_DESCRIPTIONS = {
     "nod": "Nod the head, acknowledge, or express thanks.",
@@ -57,12 +58,13 @@ class MotionCapability:
 
 class CapabilityRegistry:
     def __init__(self, *, simulated, motion=False, profile=None, scale=0.25,
-                 lighting=None, tts_mode=None, recording_cache=None):
+                 lighting=None, tts_mode=None, recording_cache=None, expressions_enabled=False):
         if simulated and motion:
             raise ValueError("Physical motion cannot use a simulated capability registry")
         self.simulated = simulated
         self.lighting = lighting
         self.tts_mode = tts_mode
+        self.expressions_enabled = expressions_enabled
         if simulated:
             self.motions = {
                 name: MotionCapability(name, MOTION_DESCRIPTIONS.get(name, name), entry["file"],
@@ -121,6 +123,15 @@ class CapabilityRegistry:
             approvals[name] = digest, limit, autonomous
         return approvals
 
+    def expression_motion(self, preset, *, motion_ready=True, lighting_ready=True):
+        if not (self.expressions_enabled and motion_ready and lighting_ready
+                and getattr(self.lighting, "supports_expression_color", False)):
+            return None
+        motion = self.motions.get(preset.motion)
+        if motion and motion.enabled and motion.allow_autonomous:
+            return motion
+        return None
+
     def prompt_data(self, *, motion_ready=True, lighting_ready=True):
         motions = []
         for capability in self.motions.values():
@@ -131,6 +142,13 @@ class CapabilityRegistry:
         lighting = None
         if self.lighting is not None and lighting_ready:
             lighting = {"simulated": self.lighting.simulated, "operations": LIGHT_OPERATIONS,
-                        **self.lighting.state()}
-        return {"motion_simulated": self.simulated, "motions": motions,
+                        "mode": self.lighting.mode, **self.lighting.state()}
+        data = {"motion_simulated": self.simulated, "motions": motions,
                 "lighting": lighting, "tts": self.tts_mode, "stop": True}
+        if self.expressions_enabled:
+            data["expressions"] = [
+                {"name": name, "description": preset.description}
+                for name, preset in EXPRESSION_PRESETS.items()
+                if self.expression_motion(preset, motion_ready=motion_ready, lighting_ready=lighting_ready)
+            ]
+        return data

@@ -119,7 +119,7 @@ class DemoPlayer:
         (self._cancel if cancel_event is None else cancel_event).set()
 
     def play(self, name, targets=None, *, source="generated", scale=0.25, cancel_event=None,
-             recording_sha256=None, recordings_dir=None):
+             recording_sha256=None, recordings_dir=None, on_first_frame=None):
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("An action is already playing")
         try:
@@ -158,6 +158,8 @@ class DemoPlayer:
                 self.robot.send_action(pose)
                 if index == 0:
                     mark("motion_first_command", tick)
+                    if on_first_frame is not None:
+                        on_first_frame()
                 if cancel.wait(max(0, 1 / self.fps - (time.monotonic() - tick))):
                     return False
             return True

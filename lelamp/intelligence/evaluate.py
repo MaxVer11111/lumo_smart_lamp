@@ -24,8 +24,8 @@ def read_cases(path=CASES):
 
 
 def action_labels(action):
-    if action.type == "motion":
-        return {f"motion:{action.name}"}
+    if action.type in ("motion", "expression"):
+        return {f"{action.type}:{action.name}"}
     if action.type == "lighting":
         label = f"lighting:{action.operation}"
         return {label} if action.value is None else {label, f"{label}:{action.value:g}"}
@@ -50,6 +50,7 @@ def evaluate(llm, cases, verbose=False):
         for case in cases:
             lighting.set_mode("default")
             lighting.turn_off()
+            registry.expressions_enabled = case.get("expressions_enabled", False)
             if case.get("no_lighting"):
                 registry.lighting = None
             else:

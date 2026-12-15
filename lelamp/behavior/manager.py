@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
 
+from .expressions import ExpressionPlayback
 from .performance import Trace, current_trace
 
 logger = logging.getLogger(__name__)
@@ -50,6 +51,7 @@ class Job:
     run: object
     cancel: threading.Event = field(default_factory=threading.Event)
     result: Future = field(default_factory=Future)
+    group: ExpressionPlayback | None = None
 
 
 class BehaviorManager:
@@ -61,6 +63,7 @@ class BehaviorManager:
         self._devices = {"motion": motion, "lighting": lighting, "audio": tts}
         self._pending = {lane: deque() for lane in self._devices}
         self._active = {}
+        self._reserved = {}
         self._faults = set()
         self._condition = threading.Condition()
         self._clock = clock
@@ -90,6 +93,7 @@ class BehaviorManager:
                     dropped = self._cancel_interaction_locked(self._latest)
                 else:
                     self._latest.cancel.set()
+                    dropped = self._cancel_interaction_locked(self._latest, grouped_only=True)
             ticket = Interaction(uuid.uuid4().hex[:12], self._clock() + self._ttl)
             self._latest = ticket if not self._stopped and not self._closed else None
             self._used = False
@@ -182,11 +186,15 @@ class BehaviorManager:
                 result = DispatchResult("success", "P0 stop requested")
             else:
                 queues = self._pending.copy()
+                now = self._clock()
+                groups = {task.group for lane, queue in queues.items() for task in queue
+                          if task.group is not None and (task.ticket.expires <= now or any(
+                              job.lane == lane and self._supersedes(job, task) for job in jobs))}
+                dropped = self._remove_pending_groups(queues, groups)
                 accepted = []
                 for job in jobs:
                     if not self._ready(job.lane):
                         return DispatchResult("unsupported", f"{job.lane} unavailable")
-                    now = self._clock()
                     queue = queues[job.lane]
                     retained = deque(task for task in queue if task.ticket.expires > now
                                      and not self._supersedes(job, task))
@@ -221,6 +229,16 @@ class BehaviorManager:
                 (queued.ticket is not job.ticket and queued.priority == job.priority
                  and (job.lane == "audio" or
                       (job.lane == "motion" and job.priority == Priority.P2))))
+
+    @staticmethod
+    def _remove_pending_groups(queues, groups):
+        if not groups:
+            return []
+        dropped = []
+        for lane, queue in queues.items():
+            dropped.extend(job for job in queue if job.group in groups)
+            queues[lane] = deque(job for job in queue if job.group not in groups)
+        return dropped
 
     def local_stop(self):
         with self._condition:
@@ -263,19 +281,33 @@ class BehaviorManager:
         ticket.trace.mark("cancel_requested")
         ticket.cancel.set()
 
-    def _cancel_interaction_locked(self, ticket):
-        self._mark_cancelled(ticket)
+    def _cancel_interaction_locked(self, ticket, *, grouped_only=False):
+        if not grouped_only:
+            self._mark_cancelled(ticket)
+
+        def matches(job):
+            return job.ticket is ticket and (not grouped_only or job.group is not None)
+
         dropped = []
         for lane, queue in self._pending.items():
-            dropped.extend(job for job in queue if job.ticket is ticket)
-            self._pending[lane] = deque(job for job in queue if job.ticket is not ticket)
+            dropped.extend(job for job in queue if matches(job))
+            self._pending[lane] = deque(job for job in queue if not matches(job))
             active = self._active.get(lane)
-            if active and active.ticket is ticket:
+            if active and matches(active):
                 self._cancel_active(active)
         self._condition.notify_all()
         return dropped
 
     def _cancel_active(self, job):
+        if job.group is None:
+            self._cancel_job(job)
+            return
+        for active in self._active.values():
+            if active.group is job.group:
+                self._cancel_job(active)
+        job.group.wake()
+
+    def _cancel_job(self, job):
         if job.cancel.is_set():
             return
         if job.lane == "motion":
@@ -301,29 +333,67 @@ class BehaviorManager:
             # Cancelling the result handle only stops the caller's observation.
             pass
 
+    def _take_job_locked(self, lane):
+        # A reserved peer still needs to retire its job when shutdown cancels it.
+        reserved = self._reserved.pop(lane, None)
+        if reserved is not None:
+            return reserved
+        queue = self._pending[lane]
+        if self._closed or not queue or (lane == "audio" and self._listening):
+            return None
+        job = min(queue, key=lambda task: task.priority)
+        if job.group is not None:
+            other_lane = "lighting" if lane == "motion" else "motion"
+            other_queue = self._pending[other_lane]
+            if other_lane in self._active or not other_queue:
+                return None
+            other = min(other_queue, key=lambda task: task.priority)
+            if other.group is not job.group:
+                return None
+            other_queue.remove(other)
+            self._active[other_lane] = self._reserved[other_lane] = other
+            self._condition.notify_all()
+        queue.remove(job)
+        self._active[lane] = job
+        return job
+
     def _worker(self, lane):
         while True:
             with self._condition:
-                self._condition.wait_for(lambda: self._closed or (
-                    self._pending[lane] and (lane != "audio" or not self._listening)))
-                if self._closed:
-                    return
-                queue = self._pending[lane]
-                job = min(queue, key=lambda task: task.priority)
-                queue.remove(job)
-                self._active[lane] = job
+                while True:
+                    grouped = [task for queue in self._pending.values()
+                               for task in queue if task.group is not None]
+                    now = self._clock()
+                    expired = self._remove_pending_groups(
+                        self._pending, {task.group for task in grouped if task.ticket.expires <= now})
+                    if expired:
+                        self._condition.notify_all()
+                        break
+                    job = self._take_job_locked(lane)
+                    if job is not None or self._closed:
+                        break
+                    deadline = min((task.ticket.expires for task in grouped), default=None)
+                    self._condition.wait(None if deadline is None else deadline - now)
+            if expired:
+                self._finish_dropped(expired)
+                continue
+            if job is None:
+                return
 
             started = self._clock()
             dropped = []
             detail = ""
+            status = "cancelled"
             trace_context = current_trace.set(job.ticket.trace)
             try:
-                if job.cancel.is_set() or started >= job.ticket.expires:
+                if job.cancel.is_set() or (job.group is None and started >= job.ticket.expires):
                     status, detail = "cancelled", "stopped or expired before execution"
                 else:
                     job.ticket.trace.mark(f"{_trace_lane(lane)}_started")
                     completed = job.run(job.cancel)
-                    status = "success" if completed is not False and not job.cancel.is_set() else "cancelled"
+                    # Group members acknowledge cancellation at their own completion boundary.
+                    if completed is not False and (job.group is not None or not job.cancel.is_set()):
+                        status = "success"
             except Exception as exc:
                 status, detail = "failed", type(exc).__name__
                 if lane == "audio":
@@ -333,9 +403,13 @@ class BehaviorManager:
                         self._faults.add(lane)
                         dropped = list(self._pending[lane])
                         self._pending[lane].clear()
+                        dropped.extend(self._remove_pending_groups(
+                            self._pending, {task.group for task in dropped if task.group is not None}))
             finally:
                 current_trace.reset(trace_context)
                 with self._condition:
+                    if job.group is not None and status != "success":
+                        self._cancel_active(job)
                     del self._active[lane]
                     self._condition.notify_all()
             logger.info("interaction=%s %s_seconds=%.3f", job.ticket.id, lane, self._clock() - started)

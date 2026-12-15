@@ -228,6 +228,7 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
         parser.error("--vad and --streaming-asr require ai mode")
     robot = manager = llm = asr = tts = capture = benchmark = None
     code = 0
+    stage = "configuration"
     try:
         voice = args.mode == "ai"
         provider = os.getenv("ASR_PROVIDER", "bailian_http").strip().lower()
@@ -279,25 +280,30 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
         simulated = not args.enable_motion
         lighting_enabled = env_flag("LIGHTING_ENABLED")
         lighting = LightingController() if simulated else None
-        if lighting_enabled and args.mode == "ai" and not args.dry_run:
-            lighting = _initialize_lighting(lighting_factory, fallback=lighting)
+        if lighting_enabled and args.mode in ("ai", "chat") and not args.dry_run:
+            lighting = _initialize_lighting(lighting_factory or _default_lighting_factory,
+                                            fallback=lighting)
         profile = MotionProfile.load(args.profile) if args.enable_motion else None
         if profile and profile.data["lamp_id"] != args.id:
             raise ValueError("Motion profile belongs to a different lamp")
         registry = CapabilityRegistry(simulated=simulated, motion=args.enable_motion, profile=profile,
                                       scale=args.scale, lighting=lighting, tts_mode=tts.mode if tts else None,
-                                      recording_cache=recording_cache)
+                                      recording_cache=recording_cache,
+                                      expressions_enabled=env_flag("EXPRESSION_PRESETS_ENABLED"))
         motion = MockMotion()
         if args.enable_motion:
+            stage = "follower startup"
             input("Support the lamp and clear its travel area. Press Enter to arm verified motion: ")
             robot = connect_robot(args.id, args.port, profile, hold_on_error=True)
             motion = RecordedMotion(DemoPlayer(robot, profile, recording_cache=recording_cache), args.scale)
         else:
             print("Motion is simulated. Lighting is simulated unless a verified backend is initialized.")
+        stage = "behavior scheduler startup"
         manager = BehaviorManager(motion, lighting, tts)
         dispatcher = CommandDispatcher(registry, manager, motion, lighting, tts)
         with asyncio.Runner() as runner, ExitStack() as transport:
             if streaming_llm:
+                stage = "LLM streaming startup"
                 connection = llm.streaming_session()
                 runner.run(connection.__aenter__())
                 transport.callback(lambda: runner.run(connection.__aexit__(None, None, None)))
@@ -306,6 +312,7 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
                 capture=capture, streaming_asr=streaming_asr, benchmark=benchmark, streaming_llm=streaming_llm,
                 action_first=action_first, incremental_tts=incremental_tts, fast_path=fast_path,
                 history_turns=history_turns, reflex=reflex, run_async=runner.run)
+            stage = "interaction"
             _input_loop(args, runtime, manager)
     except (KeyboardInterrupt, EOFError):
         if manager:
@@ -313,9 +320,12 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
         print("Stopped. Pending behaviors have been cancelled.")
         code = 130
     except Exception as exc:
-        # I/O exceptions and SDK errors can contain device or endpoint details.
-        detail = redact_secrets(str(exc)) if isinstance(exc, ValueError) else type(exc).__name__
-        logger.error("AI startup or runtime error: %s", detail)
+        detail = type(exc).__name__
+        if isinstance(exc, ValueError) or stage == "follower startup":
+            message = redact_secrets(str(exc)).strip()
+            if message:
+                detail = f"{detail}: {message}"
+        logger.error("AI error during %s (%s)", stage, detail)
         code = 1
     finally:
         if manager:
@@ -349,10 +359,13 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
     return code
 
 
+def _default_lighting_factory():
+    from .lighting.ws2812 import controller_from_env
+
+    return controller_from_env()
+
+
 def _initialize_lighting(factory, *, fallback):
-    if factory is None:
-        logger.warning("No verified LED backend is installed")
-        return fallback
     try:
         controller = factory()
         if controller is None or controller.simulated:
