@@ -33,13 +33,14 @@ class AIRuntime:
     def __init__(self, llm, registry, dispatcher, manager, *, asr=None, recorder=record_audio,
                  output=print, show_json=False, capture=None, streaming_asr=False, benchmark=None,
                  streaming_llm=False, action_first=True, incremental_tts=True, fast_path=False,
-                 history_turns=0, reflex=False, run_async=asyncio.run):
+                 history_turns=0, reflex=False, run_async=asyncio.run, local_speech=False):
         self.llm, self.registry, self.dispatcher, self.manager = llm, registry, dispatcher, manager
         self.asr, self.recorder, self.output, self.show_json = asr, recorder, output, show_json
         self.capture, self.streaming_asr, self.benchmark = capture, streaming_asr, benchmark
         self.streaming_llm, self.action_first = streaming_llm, action_first
         self.incremental_tts = incremental_tts and action_first
         self.fast_path, self.reflex = fast_path, reflex
+        self.local_speech = local_speech
         self.run_async = run_async
         self.session = Session(manager, preempt=streaming_llm, history_turns=history_turns)
 
@@ -116,10 +117,27 @@ class AIRuntime:
         if not self.manager.accepts(ticket):
             return self._failure(ticket, "LLM", "Interaction cancelled or expired")
         self.session.state(ticket, "THINKING")
-        local = local_decision(text, self.registry.motions, enabled=self.fast_path)
+        local = local_decision(text, self.registry.motions, enabled=self.fast_path, confirm=self.local_speech)
+        ticket.trace.increment("local_intent_hit", int(local is not None))
         if local is not None:
             ticket.trace.mark("local_intent")
             return self._dispatch(ticket, text, local, started)
+        tts = self.dispatcher.tts
+        if not isinstance(tts, RealtimeTTS):
+            return self._cloud_decision(ticket, text, started)
+        tts.prepare(ticket)
+        result = None
+        try:
+            result = self._cloud_decision(ticket, text, started)
+            return result
+        finally:
+            # Audio is the last job in both ordinary and incremental dispatch.
+            if result and result.jobs and ticket.trace.has("tts_submitted"):
+                result.jobs[-1].add_done_callback(lambda _: tts.discard(ticket.id))
+            else:
+                tts.discard(ticket.id)
+
+    def _cloud_decision(self, ticket, text, started):
         self._feedback(ticket, "THINKING")
         llm_started = time.monotonic()
         try:
@@ -311,7 +329,8 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
                 llm, registry, dispatcher, manager, asr=asr, show_json=args.mode == "chat",
                 capture=capture, streaming_asr=streaming_asr, benchmark=benchmark, streaming_llm=streaming_llm,
                 action_first=action_first, incremental_tts=incremental_tts, fast_path=fast_path,
-                history_turns=history_turns, reflex=reflex, run_async=runner.run)
+                history_turns=history_turns, reflex=reflex, run_async=runner.run,
+                local_speech=env_flag("LOCAL_INTENT_SPEECH_ENABLED"))
             stage = "interaction"
             _input_loop(args, runtime, manager)
     except (KeyboardInterrupt, EOFError):
@@ -335,7 +354,7 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
                 manager.close()
             finally:
                 signal.signal(signal.SIGINT, previous)
-        for resource in (capture, tts, getattr(asr, "client", None), getattr(llm, "client", None)):
+        for resource in (capture, tts, asr, getattr(asr, "client", None), getattr(llm, "client", None)):
             close = getattr(resource, "close", None)
             if close:
                 try:

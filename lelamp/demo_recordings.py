@@ -55,16 +55,23 @@ def load_preview_motions(registry_path=None):
             raise ValueError(f"Invalid preview duration or frame rate for {name}")
         with (path.parent / filename).open(encoding="utf-8", newline="") as source:
             reader = csv.reader(source)
-            if next(reader, None) != NUMBERED_HEADER:
+            header = next(reader, None)
+            timestamped = header == RECORDING_HEADER
+            if not timestamped and header != NUMBERED_HEADER:
                 raise ValueError(f"Invalid preview CSV header for {name}")
             frame_count = 0
+            first = previous = 0.0
             for index, row in enumerate(reader):
                 frame = [float(value) for value in row]
                 if (len(frame) != 6 or not all(math.isfinite(value) for value in frame)
-                        or not math.isclose(frame[0], index / fps, rel_tol=0, abs_tol=1e-6)):
+                        or (not timestamped and not math.isclose(frame[0], index / fps, rel_tol=0, abs_tol=1e-6))
+                        or (timestamped and index and not math.isclose(frame[0] - previous, 1 / fps, rel_tol=.02))):
                     raise ValueError(f"Invalid preview frame {index} for {name}")
+                if not index:
+                    first = frame[0]
+                previous = frame[0]
                 frame_count += 1
-            if frame_count < 2 or not math.isclose((frame_count - 1) / fps, duration, abs_tol=1e-6):
+            if frame_count < 2 or not math.isclose(previous - first, duration, abs_tol=1e-6):
                 raise ValueError(f"Preview duration does not match the CSV for {name}")
     return registry
 

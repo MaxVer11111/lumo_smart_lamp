@@ -4,6 +4,7 @@ import asyncio
 import json
 from contextlib import aclosing
 
+from ..behavior.performance import current_trace
 from ..audio.realtime import RealtimeCancelled, cancellable
 from ..audio.speech_buffer import SpeechBuffer
 from ..behavior.manager import DispatchResult
@@ -25,6 +26,7 @@ class StreamingTurn:
     async def run(self, text, capabilities):
         ticket = self.ticket
         manager = self.runtime.manager
+        token = current_trace.set(ticket.trace)
         try:
             async with asyncio.timeout(self.runtime.llm.timeout):
                 await cancellable(self._generate(text, capabilities), lambda: not manager.is_current(ticket))
@@ -42,6 +44,7 @@ class StreamingTurn:
             manager.cancel_interaction(ticket)
             return self._result("rejected", f"Streaming interaction failed: {type(exc).__name__}")
         finally:
+            current_trace.reset(token)
             self.buffer.finish()
             if ticket.cancel.is_set():
                 ticket.trace.mark("generation_cancelled")
@@ -107,6 +110,7 @@ class StreamingTurn:
         if self.runtime.dispatcher.tts is None:
             return
         if self.audio_job is None:
+            self.ticket.trace.mark("tts_text_ready")
             result = self.runtime.dispatcher.stream_speech(self.ticket, self.decision.event, self.buffer)
             if not result.jobs:
                 self.ticket.trace.increment("streaming_speech_unavailable")

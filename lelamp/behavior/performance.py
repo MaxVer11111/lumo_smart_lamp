@@ -13,6 +13,20 @@ logger = logging.getLogger(__name__)
 current_trace = ContextVar("interaction_trace", default=None)
 
 METRICS = {
+    "last_partial_to_endpoint_ms": ("asr_last_partial", "endpoint_detected"),
+    "asr_session_finish_to_release_ms": ("asr_session_finished", "asr_released"),
+    "asr_cleanup_ms": ("asr_session_finished", "asr_cleanup_finished"),
+    "llm_prompt_build_ms": ("llm_prompt_started", "llm_prompt_finished"),
+    "llm_http_headers_ms": ("llm_http_started", "llm_http_headers"),
+    "llm_first_chunk_ms": ("llm_http_started", "llm_first_chunk"),
+    "llm_first_reasoning_ms": ("llm_http_started", "llm_first_reasoning"),
+    "llm_first_content_ms": ("llm_http_started", "llm_first_content"),
+    "tts_connect_ms": ("tts_connect_started", "tts_connected"),
+    "tts_session_init_ms": ("tts_connected", "tts_session_updated"),
+    "tts_synthesis_ms": ("tts_text_committed", "tts_first_pcm"),
+    "tts_text_to_pcm_ms": ("tts_text_ready", "tts_first_pcm"),
+    "first_light_latency_ms": ("speech_ended", "lighting_started"),
+    "light_applied_latency_ms": ("speech_ended", "lighting_applied"),
     "recording_ms": ("recording_started", "recording_ended"),
     "endpoint_latency_ms": ("speech_ended", "endpoint_detected"),
     "asr_final_latency_ms": ("recording_ended", "asr_final"),
@@ -47,6 +61,7 @@ METRICS = {
 class Trace:
     def __init__(self):
         self.started = time.monotonic()
+        self.cleanup = None
         self.events = {}
         self.counts = {}
         self.lock = threading.Lock()
@@ -54,6 +69,14 @@ class Trace:
     def mark(self, event, when=None):
         with self.lock:
             self.events.setdefault(event, time.monotonic() if when is None else when)
+
+    def has(self, event):
+        with self.lock:
+            return event in self.events
+
+    def mark_last(self, event, when=None):
+        with self.lock:
+            self.events[event] = time.monotonic() if when is None else when
 
     def increment(self, name, amount=1):
         with self.lock:
@@ -70,6 +93,7 @@ class Trace:
             return None
 
         metrics = {name: elapsed(*pair) for name, pair in METRICS.items()}
+        metrics["llm_prompt_tokens"] = counts.get("llm_prompt_tokens")
         outputs = [value for key, value in metrics.items()
                    if key in ("first_motion_command_latency_ms", "first_audio_output_latency_ms")
                    and value is not None]
@@ -87,7 +111,7 @@ def mark(event, when=None):
 
 def summarize(rows):
     metrics = {}
-    for name in (*METRICS, "end_to_end_ms"):
+    for name in (*METRICS, "end_to_end_ms", "llm_prompt_tokens"):
         values = sorted(row["metrics"][name] for row in rows if row["metrics"].get(name) is not None)
         if values:
             metrics[name] = {"n": len(values), "p50": round(statistics.median(values), 3),
@@ -97,8 +121,12 @@ def summarize(rows):
                    or any(job != "success" for job in row["jobs"])
                    or bool(row.get("counts", {}).get("tts_queue_skipped"))
                    or bool(row.get("counts", {}).get("streaming_speech_unavailable")) for row in rows)
+    counts = {}
+    for row in rows:
+        for name, value in row.get("counts", {}).items():
+            counts[name] = counts.get(name, 0) + value
     return {"n": len(rows), "failures": failures, "failure_rate": failures / len(rows) if rows else None,
-            "metrics": metrics}
+            "metrics": metrics, "counts": counts}
 
 
 class Benchmark:
@@ -133,6 +161,8 @@ class Benchmark:
 def observe(ticket, result, benchmark=None):
     sequence = benchmark.reserve() if benchmark else None
     pending = set(result.jobs)
+    if ticket.trace.cleanup is not None:
+        pending.add(ticket.trace.cleanup)
     lock = threading.Lock()
 
     def finish():
@@ -152,7 +182,7 @@ def observe(ticket, result, benchmark=None):
                 finish()
 
     if pending:
-        for job in result.jobs:
+        for job in tuple(pending):
             job.add_done_callback(completed)
     else:
         finish()
@@ -161,7 +191,13 @@ def observe(ticket, result, benchmark=None):
 def summarize_groups(rows):
     groups = {}
     for row in rows:
-        groups.setdefault(row["label"], {}).setdefault(row["phase"], []).append(row)
+        phases = groups.setdefault(row["label"], {})
+        phase = row["phase"]
+        phases.setdefault(phase, []).append(row)
+        events = row.get("events_ms", {})
+        route = "local" if "local_intent" in events else "cloud" if "llm_requested" in events else None
+        if route:
+            phases.setdefault(f"{route}_{phase}", []).append(row)
     return {label: {phase: summarize(group) for phase, group in phases.items()}
             for label, phases in groups.items()}
 

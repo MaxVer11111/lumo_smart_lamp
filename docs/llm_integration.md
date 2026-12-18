@@ -254,3 +254,45 @@ sudo env HF_LEROBOT_CALIBRATION=/home/lumo/.cache/huggingface/lerobot/calibratio
   --streaming-tts --incremental-tts --no-fast-path --reflex --debug-ai \
   --benchmark --benchmark-label expression-hardware \
   --benchmark-output perf-expression-hardware.jsonl
+
+
+  v3
+
+ROOT=/home/lumo/lelamp_runtime
+cd "$ROOT/.v3-test-pt87ze"
+
+sudo env \
+  HF_LEROBOT_CALIBRATION=/home/lumo/.cache/huggingface/lerobot/calibration \
+  ASR_LANGUAGE=en \
+  LIGHTING_ENABLED=true \
+  EXPRESSION_PRESETS_ENABLED=true \
+  VAD_SILENCE_MS=620 \
+  ASR_RELEASE_ON_SESSION_FINISHED=true \
+  LLM_ENABLE_THINKING=false \
+  LLM_COMPACT_PROMPT_ENABLED=true \
+  LOCAL_INTENT_SPEECH_ENABLED=true \
+  TTS_PRECONNECT_ENABLED=true \
+  TTS_INITIAL_BUFFER_MS=80 \
+  "$ROOT/.venv/bin/python" -m lelamp.demo ai \
+  --enable-motion \
+  --id mylamp \
+  --port /dev/ttyACM0 \
+  --profile "$ROOT/mylamp-demo.json" \
+  --device 2 \
+  --scale 1.0 \
+  --vad \
+  --streaming-asr \
+  --streaming-llm \
+  --action-first \
+  --streaming-tts \
+  --incremental-tts \
+  --fast-path \
+  --reuse-audio \
+  --motion-cache \
+  --reflex \
+  --debug-ai \
+  --benchmark \
+  --benchmark-label v3-hardware \
+  --benchmark-output "$ROOT/perf-v3-hardware.jsonl"
+
+cd "$ROOT"

@@ -73,7 +73,10 @@ class CommandDispatcher:
             elif action.type == "lighting":
 
                 def light(cancel, action=action):
-                    return self.lighting.execute(action.operation, action.value, cancel=cancel)
+                    applied = self.lighting.execute(action.operation, action.value, cancel=cancel)
+                    if applied:
+                        ticket.trace.mark("lighting_applied")
+                    return applied
 
                 jobs.append(Job(ticket, "lighting", action.operation, priority, light))
             elif action.type == "expression":
@@ -90,6 +93,8 @@ class CommandDispatcher:
                 jobs.extend((Job(ticket, "motion", action.name, priority, express_motion, group=playback),
                              Job(ticket, "lighting", action.name, priority, express_lighting, group=playback)))
         if self.tts and event.speech.strip():
+            ticket.trace.mark("tts_text_ready")
+
             def speak(cancel):
                 if cancel.is_set():
                     return False

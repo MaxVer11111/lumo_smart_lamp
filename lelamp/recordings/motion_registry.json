@@ -15,7 +15,7 @@
   },
   "empathy": {
     "file": "motions/empathy.csv",
-    "duration": 4.0,
+    "duration": 4.4,
     "default_speed": 1.0,
     "default_intensity": 1.0,
     "fps": 50.0
@@ -43,10 +43,10 @@
   },
   "idle": {
     "file": "motions/idle.csv",
-    "duration": 1.0,
+    "duration": 60.093871836,
     "default_speed": 1.0,
     "default_intensity": 1.0,
-    "fps": 50.0
+    "fps": 30.0
   },
   "nod": {
     "file": "motions/nod.csv",

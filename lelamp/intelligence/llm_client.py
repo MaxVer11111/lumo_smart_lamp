@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, nullcontext
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, OpenAI
 
+from ..behavior.performance import current_trace, mark
 from .prompts import system_prompt
 
 
@@ -16,7 +17,8 @@ class LLMError(RuntimeError):
 
 class LLMClient:
     def __init__(self, *, client=None, async_client=None, model=None, temperature=0.3, max_tokens=512,
-                 timeout=15, response_format="text", token_parameter="max_tokens"):
+                 timeout=15, response_format="text", token_parameter="max_tokens",
+                 thinking="auto", compact=False):
         if not model or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Set LLM_MODEL and a positive finite LLM_TIMEOUT")
         if temperature is not None and not 0 <= temperature <= 2:
@@ -29,7 +31,12 @@ class LLMClient:
         self.async_client = async_client
         self.model = model
         self.timeout = timeout
+        self.compact = compact
         self.options = {}
+        if thinking not in ("auto", "true", "false"):
+            raise ValueError("LLM_ENABLE_THINKING must be auto, true or false")
+        if thinking != "auto":
+            self.options["extra_body"] = {"enable_thinking": thinking == "true"}
         if temperature is not None:
             self.options["temperature"] = temperature
         if token_parameter:
@@ -62,13 +69,17 @@ class LLMClient:
             raise ValueError("Check numeric LLM_TEMPERATURE, LLM_MAX_TOKENS and LLM_TIMEOUT settings") from None
         return cls(model=os.getenv("LLM_MODEL", "").strip(), temperature=temperature,
                    max_tokens=max_tokens, timeout=timeout,
+                   thinking=os.getenv("LLM_ENABLE_THINKING", "auto").strip().lower(),
+                   compact=env_flag("LLM_COMPACT_PROMPT_ENABLED"),
                    response_format=os.getenv("LLM_RESPONSE_FORMAT", "text").strip(),
                    token_parameter=os.getenv("LLM_TOKEN_PARAMETER", "max_tokens").strip())
 
-    @staticmethod
-    def _messages(text, capabilities, history, *, streaming=False):
+    def _messages(self, text, capabilities, history, *, streaming=False):
+        mark("llm_prompt_started")
+        prompt = system_prompt(capabilities, streaming=streaming, history=bool(history), compact=self.compact)
+        mark("llm_prompt_finished")
         return [
-            {"role": "system", "content": system_prompt(capabilities, streaming=streaming, history=bool(history))},
+            {"role": "system", "content": prompt},
             *history,
             {"role": "user", "content": text},
         ]
@@ -120,11 +131,18 @@ class LLMClient:
                 # Standalone callers also get deterministic transport cleanup.
                 async with (nullcontext(self.async_client) if self.async_client is not None
                             else AsyncOpenAI(**self._connection)) as client:
+                    mark("llm_http_started")
                     stream = await client.chat.completions.create(
                         model=self.model, messages=messages, stream=True, **options)
+                    mark("llm_http_headers")
                     async with stream:
                         finished = False
                         async for chunk in stream:
+                            mark("llm_first_chunk")
+                            usage = getattr(chunk, "usage", None)
+                            tokens = getattr(usage, "prompt_tokens", None)
+                            if isinstance(tokens, int) and (trace := current_trace.get()):
+                                trace.increment("llm_prompt_tokens", tokens)
                             if not chunk.choices:
                                 continue
                             choice = chunk.choices[0]
@@ -134,7 +152,10 @@ class LLMClient:
                                     or getattr(delta, "function_call", None)
                                     or choice.finish_reason not in (None, "stop")):
                                 raise LLMError("LLM stream was incomplete or refused")
+                            if getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None):
+                                mark("llm_first_reasoning")
                             if delta.content:
+                                mark("llm_first_content")
                                 if not isinstance(delta.content, str):
                                     raise LLMError("LLM stream returned invalid content")
                                 yield delta.content
