@@ -256,7 +256,7 @@ sudo env HF_LEROBOT_CALIBRATION=/home/lumo/.cache/huggingface/lerobot/calibratio
   --benchmark-output perf-expression-hardware.jsonl
 
 
-  v3
+ 全链路 v3
 
 ROOT=/home/lumo/lelamp_runtime
 cd "$ROOT/.v3-test-pt87ze"
@@ -273,6 +273,10 @@ sudo env \
   LOCAL_INTENT_SPEECH_ENABLED=true \
   TTS_PRECONNECT_ENABLED=true \
   TTS_INITIAL_BUFFER_MS=80 \
+  MOTOR_STEP_SMALL=10 \
+  MOTOR_STEP_LARGE=20 \
+  MOTOR_LEFT_SIGN=-1 \
+  MOTOR_UP_SIGN=-1 \
   "$ROOT/.venv/bin/python" -m lelamp.demo ai \
   --enable-motion \
   --id mylamp \
@@ -287,12 +291,24 @@ sudo env \
   --streaming-tts \
   --incremental-tts \
   --fast-path \
+  --motor-fast-path \
   --reuse-audio \
   --motion-cache \
   --reflex \
   --debug-ai \
   --benchmark \
-  --benchmark-label v3-hardware \
-  --benchmark-output "$ROOT/perf-v3-hardware.jsonl"
+  --benchmark-label v3-motor-fastpath \
+  --benchmark-output "$ROOT/perf-v3-motor-fastpath.jsonl"
 
 cd "$ROOT"
+
+
+动作测试：
+cd /home/lumo/lelamp_runtime
+
+sudo env HF_LEROBOT_CALIBRATION=/home/lumo/.cache/huggingface/lerobot/calibration \
+  .venv/bin/python -m lelamp.demo play \
+  --id mylamp --port /dev/ttyACM0 --profile mylamp-demo.json \
+  --source recording \
+  --recordings-dir /home/lumo/lelamp_runtime/lelamp/recordings/motions \
+  --action nod --scale 0.25

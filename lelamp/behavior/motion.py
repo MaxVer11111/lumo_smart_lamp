@@ -3,6 +3,9 @@ from .capabilities import CapabilityRegistry
 
 
 class MockMotion:
+    def adjust(self, command, cancel):
+        return not cancel.is_set()
+
     def play(self, capability, cancel, *, on_first_frame=None):
         if on_first_frame is not None and not cancel.is_set():
             on_first_frame()
@@ -17,6 +20,13 @@ class RecordedMotion:
         self.player = player
         self.scale = scale
         self.approvals = CapabilityRegistry.motion_approvals(player.profile)
+
+    def adjust(self, command, cancel):
+        if CapabilityRegistry.motion_approvals(self.player.profile) != self.approvals:
+            raise RuntimeError("Motion profile authorization changed")
+        if command.operation == "neutral":
+            return self.player.play("neutral", targets=[self.player.profile.neutral], cancel_event=cancel)
+        return self.player.move_relative(command.joint, command.delta, cancel_event=cancel)
 
     def play(self, capability, cancel, *, on_first_frame=None):
         if cancel.is_set():

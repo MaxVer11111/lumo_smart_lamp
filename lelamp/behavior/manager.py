@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
 
+from ..demo_motion import MotionRejected
+from ..intelligence.motor_intent import MotorCommand
 from .expressions import ExpressionPlayback
 from .performance import Trace, current_trace
 
@@ -52,6 +54,7 @@ class Job:
     cancel: threading.Event = field(default_factory=threading.Event)
     result: Future = field(default_factory=Future)
     group: ExpressionPlayback | None = None
+    adjustment: MotorCommand | None = None
 
 
 class BehaviorManager:
@@ -60,6 +63,7 @@ class BehaviorManager:
         if queue_size < 1 or interaction_ttl <= 0:
             raise ValueError("Queue size and interaction lifetime must be positive")
         self._motion = motion
+        self._last_adjustment = None
         self._devices = {"motion": motion, "lighting": lighting, "audio": tts}
         self._pending = {lane: deque() for lane in self._devices}
         self._active = {}
@@ -240,6 +244,13 @@ class BehaviorManager:
             queues[lane] = deque(job for job in queue if job.group not in groups)
         return dropped
 
+    def last_adjustment(self):
+        with self._condition:
+            # Never replay a stale direction while a newer motion is still in flight.
+            if "motion" in self._active or self._pending["motion"]:
+                return None
+            return self._last_adjustment
+
     def local_stop(self):
         with self._condition:
             self._stopped = True
@@ -255,6 +266,7 @@ class BehaviorManager:
             return True
 
     def _stop_locked(self):
+        self._last_adjustment = None
         if self._latest is not None:
             self._mark_cancelled(self._latest)
         self._latest = None
@@ -394,6 +406,8 @@ class BehaviorManager:
                     # Group members acknowledge cancellation at their own completion boundary.
                     if completed is not False and (job.group is not None or not job.cancel.is_set()):
                         status = "success"
+            except MotionRejected as exc:
+                status, detail = "rejected", str(exc)
             except Exception as exc:
                 status, detail = "failed", type(exc).__name__
                 if lane == "audio":
@@ -410,6 +424,9 @@ class BehaviorManager:
                 with self._condition:
                     if job.group is not None and status != "success":
                         self._cancel_active(job)
+                    if lane == "motion":
+                        self._last_adjustment = (job.adjustment if status == "success"
+                                                 and not job.cancel.is_set() else None)
                     del self._active[lane]
                     self._condition.notify_all()
             logger.info("interaction=%s %s_seconds=%.3f", job.ticket.id, lane, self._clock() - started)

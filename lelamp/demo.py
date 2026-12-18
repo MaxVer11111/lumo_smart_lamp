@@ -105,7 +105,8 @@ def parser():
         ("action-first", "Dispatch the decision before the LLM completes the reply"),
         ("incremental-tts", "Start synthesis after the first complete speech event"),
         ("fast-path", "Route exact local light and motion commands without the LLM"),
-        ("reflex", "Show local listening and thinking feedback in the terminal"),
+        ("motor-fast-path", "Enable local relative servo adjustments with --fast-path"),
+        ("reflex", "Show listening, final ASR text and thinking feedback in the terminal"),
         ("streaming-tts", "Play Qwen TTS PCM as it arrives"),
         ("reuse-audio", "Reuse stopped input and streaming output device handles"),
         ("motion-cache", "Cache validated recording data for authorized physical motion"),
@@ -134,7 +135,7 @@ def main(argv=None):
     if (args.enable_motion or args.debug_ai or args.benchmark
             or any(option is not None for option in (args.vad, args.streaming_asr, args.streaming_tts,
                                                     args.reuse_audio, args.motion_cache, args.streaming_llm,
-                                                    args.action_first, args.incremental_tts, args.fast_path,
+                                                    args.action_first, args.incremental_tts, args.fast_path, args.motor_fast_path,
                                                     args.reflex))):
         p.error("AI pipeline options require chat or ai mode")
     args.source = args.source or ("recording" if args.mode in ("voice", "commands") else "generated")

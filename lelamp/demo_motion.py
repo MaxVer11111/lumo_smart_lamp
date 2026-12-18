@@ -103,6 +103,10 @@ def export_csv(path, frames, fps=30):
             writer.writerow({"timestamp": index / fps, **pose})
 
 
+class MotionRejected(ValueError):
+    """A requested target exceeds limits. The hardware remains usable."""
+
+
 class DemoPlayer:
     """Synchronous single-writer player. stop() may be called from another thread."""
 
@@ -118,7 +122,14 @@ class DemoPlayer:
         # Holding torque is retained; never command a return-to-neutral on stop.
         (self._cancel if cancel_event is None else cancel_event).set()
 
+    def move_relative(self, joint, delta, *, cancel_event):
+        if joint not in ("base_yaw.pos", "wrist_pitch.pos") or not math.isfinite(delta):
+            raise MotionRejected("Invalid motor adjustment")
+        return self.play("motor_adjust", source="relative", adjustment=(joint, delta),
+                         cancel_event=cancel_event)
+
     def play(self, name, targets=None, *, source="generated", scale=0.25, cancel_event=None,
+             adjustment=None,
              recording_sha256=None, recordings_dir=None, on_first_frame=None):
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("An action is already playing")
@@ -146,11 +157,21 @@ class DemoPlayer:
                 frames, _ = recording_trajectory(
                     self.profile, start, name, scale, self.fps, expected_sha256=recording_sha256,
                     recordings_dir=recordings_dir, cache=self.recording_cache)
+            elif source == "relative":
+                self.profile.validate(start)
+                joint, delta = adjustment
+                target = dict(start)
+                target[joint] += delta
+                low, high = self.profile.limits[joint]
+                if not low <= target[joint] <= high:
+                    raise MotionRejected(f"{joint} target outside [{low}, {high}]")
+                frames = self.profile.trajectory(start, name, self.fps, targets=[target])
             elif source == "generated":
                 frames = self.profile.trajectory(start, name, self.fps, targets=targets)
             else:
                 raise ValueError(f"Unknown motion source: {source}")
             mark("motion_prepared")
+            changed = False
             for index, pose in enumerate(frames):
                 if cancel.is_set():
                     return False
@@ -160,6 +181,9 @@ class DemoPlayer:
                     mark("motion_first_command", tick)
                     if on_first_frame is not None:
                         on_first_frame()
+                if not changed and pose != start:
+                    changed = True
+                    mark("motion_first_change", tick)
                 if cancel.wait(max(0, 1 / self.fps - (time.monotonic() - tick))):
                     return False
             return True

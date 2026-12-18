@@ -40,6 +40,23 @@ class CommandDispatcher:
                     raise UnsupportedAction("Expression preset is unavailable or lacks local authorization")
         return event
 
+    def dispatch_motor(self, ticket, command):
+        # Only called by the local router. LLM events cannot select this job.
+        if command.operation == "repeat":
+            command = self.manager.last_adjustment()
+        if command is None or command.operation not in ("relative", "neutral"):
+            self.manager.discard(ticket)
+            return DispatchResult("rejected", "No adjustment to repeat" if command is None
+                                  else "Unsupported adjustment")
+        ticket.trace.mark("validated")
+
+        def adjust(cancel):
+            return self.motion.adjust(command, cancel)
+
+        job = Job(ticket, "motion", "motor_" + command.operation, Priority.P1, adjust,
+                  adjustment=command if command.operation == "relative" else None)
+        return self.manager.submit(ticket, [job])
+
     def dispatch(self, ticket, raw):
         if not self.manager.accepts(ticket):
             return None, DispatchResult("rejected", "Interaction is stale, expired or already dispatched")

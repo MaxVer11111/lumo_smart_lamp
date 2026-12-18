@@ -134,3 +134,51 @@ WebRTC VAD 的起点和终点由音频帧估计。现场检查低音量、句中
 - 运动、灯光、音频沿用各自的执行线程。队列提交保留显式动作优先级，较新的同优先级语音可替代过时语音，较新自主动作可替代排队中的旧自主动作。舵机依然只有一个写入线程。
 - 动作缓存复用已验证的相对录制数据。缓存键包含 CSV 哈希、MotionProfile 和校准指纹、有效限位、Scale 与 FPS。每次物理播放仍检查当前动作授权、CSV 哈希、实际校准和关节位置，并重新生成和验证前后衔接。缓存只存在于当前进程。
 - 本地 `/stop` 在终端输入状态锁定停止，Ctrl+C 可在录音和云请求期间触发本地取消和退出。两者均由本机处理。语音停止仍依赖 ASR 与 LLM。句中停顿、断网、丢帧或坏 JSON 的测试见 [基准与回归](performance_benchmark.md)。
+
+## V3 语音微调舵机
+
+在原有 V3 的 `lelamp.demo ai` 命令中保留 `--fast-path`，追加 `--motor-fast-path`。
+也可以同时启用 `LLM_FAST_PATH_ENABLED=true` 和 `MOTOR_FAST_PATH_ENABLED=true`。
+`--no-motor-fast-path` 可单独关闭微调。运行时仍需原有的 ASR 和 LLM 配置。
+中文实时识别用 `ASR_LANGUAGE=zh`，中英混用时设置 `ASR_LANGUAGE=`。
+如果用 `sudo env` 启动，在该命令中传入这些变量，替换已有的 `ASR_LANGUAGE=en`。
+
+真机沿用 `--enable-motion`、原始配置、校准校验和启动确认。先按
+[单关节 jog 测试](demo.md) 验证方向与可用行程。以下两项必须按本机实际方向设置。
+
+| 环境变量 | 正向 jog 的关节 | 设为 1 的条件 | 设为 -1 的条件 |
+|---|---|---|---|
+| `MOTOR_LEFT_SIGN` | `base_yaw.pos` | 向左转 | 向右转 |
+| `MOTOR_UP_SIGN` | `wrist_pitch.pos` | 抬头 | 低头 |
+
+`MOTOR_STEP_SMALL` 默认 3，`MOTOR_STEP_LARGE` 默认 6，单位与 profile 归一化位置相同。
+初次验证可将两者都设为 1。录制动作的 `--scale` 不缩放微调步长。
+目标超出关节 limits 时整条拒绝，不会自动缩小步长。软件限位无法检测机械碰撞。
+
+| 指令示例 | 行为 |
+|---|---|
+| 往左转一点、再往右一点、look left、turn left a little bit | 从实测位置调节底座 |
+| 抬头、往下看、look up | 只调节灯头俯仰 |
+| 大幅往左转、大幅抬头、look down a lot | 使用大步长 |
+| 再来一点、a little more | 重复最近一次成功微调，运动未结束时拒绝 |
+| 回正、复位、reset position | 平滑回到原始 neutral |
+
+启用 `--reflex` 后终端显示 `ASR:` 和最终识别文本。日志中 `route=motor` 表示进入舵机分支，
+`route=llm motor_fast_path=miss` 表示识别文本未命中本地规则。
+微调只处理 ASR 最终文本，命中后跳过当轮 LLM、TTS 和对话历史。
+普通对话和灯光指令不改变姿态。后续点头、摇头或 LLM 调用的录制动作仍先回到原始 neutral，
+动作完成后再回 neutral。停止、复位、其他运动或执行失败会清除可重复的调节。
+沿用原有按回车录音方式和退出时的扭矩处理。
+
+从仓库根目录验证 V3 副本，无需设备或云端请求。
+
+```bash
+cd .v3-test-pt87ze
+../.venv/bin/python -m unittest discover -s ../tests -p test_motor_fast_path.py
+```
+
+启用 `--benchmark` 后筛选带 `motor_parsed` 事件的成功调节。
+`motor_parse_ms` 记录本地解析，`trajectory_preparation_ms` 记录轨迹生成。
+`asr_to_motor_command_ms` 记录 ASR 最终文本到首帧写入的时间，首帧通常是起点。
+`asr_to_motor_change_ms` 记录到首个不同于起点的指令，`motion_execution_ms` 记录首帧到任务结束。
+这些指标不测量物理到位时间。
