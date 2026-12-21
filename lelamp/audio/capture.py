@@ -227,18 +227,21 @@ class MicrophoneCapture:
         trace.mark("speech_started", first_voice)
         for frame in pending:
             deliver(frame)
+        trace.increment("vad_silence_reset_count", 0)
         last_voice = end
         for _ in range(frame_number - first_frame + 1, max_frames):
             data, end = next_frame()
             deliver(data)
             if detect(data):
+                if silence_ms:
+                    trace.increment("vad_silence_reset_count")
                 last_voice = end
                 silence_ms = 0
             else:
                 silence_ms += cfg.frame_ms
                 if silence_ms >= cfg.silence_ms:
                     trace.mark("speech_ended", last_voice)
-                    trace.mark("endpoint_detected")
+                    trace.mark("endpoint_detected", end)
                     return
         raise CaptureError("Speech exceeded the recording limit before a complete endpoint")
 

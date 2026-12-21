@@ -14,7 +14,7 @@ LIGHT_OPERATIONS = ("turn_on", "turn_off", *BRIGHTNESS_LIMITS, "reading_mode", "
 ACTION_SETS = {
     "motion_control": ({"motion"},),
     "light_control": ({"lighting"},),
-    "emotion_expression": (set(), {"motion"}, {"lighting"}, {"motion", "lighting"}),
+    "emotion_expression": (set(), {"motion"}, {"lighting"}, {"motion", "lighting"}, {"expression"}),
     "conversation": (set(),),
     "combined_control": ({"motion", "lighting"},),
     "stop": ({"stop"},),
@@ -96,10 +96,10 @@ def _parse_action(data):
     if not isinstance(data, dict):
         raise InvalidEvent("Expected an action object")
     kind = data.get("type")
-    if kind == "motion":
+    if kind in ("motion", "expression"):
         _require_fields(data, {"type", "name"})
         if not isinstance(data["name"], str) or not data["name"]:
-            raise InvalidEvent("Invalid motion name")
+            raise InvalidEvent(f"Invalid {kind} name")
         return Action(kind, name=data["name"])
     if kind == "stop":
         _require_fields(data, {"type"})
@@ -122,9 +122,11 @@ def _object(**fields):
             "additionalProperties": False}
 
 
-def response_schema(motion_names, lighting):
+def response_schema(motion_names, lighting, expression_names=()):
     """Prompt schema. Local validation additionally checks intent/action consistency."""
     motions = [_object(type={"const": "motion"}, name={"enum": motion_names})] if motion_names else []
+    expressions = ([_object(type={"const": "expression"}, name={"enum": expression_names})]
+                   if expression_names else [])
     lights = []
     if lighting:
         for operation in LIGHT_OPERATIONS:
@@ -136,4 +138,5 @@ def response_schema(motion_names, lighting):
     return _object(intent={"enum": INTENTS}, user_emotion={"enum": EMOTIONS},
                    speech={"type": "string", "maxLength": MAX_SPEECH},
                    actions={"type": "array", "maxItems": 2,
-                            "items": {"oneOf": [_object(type={"const": "stop"}), *motions, *lights]}})
+                            "items": {"oneOf": [_object(type={"const": "stop"}), *motions,
+                                               *lights, *expressions]}})

@@ -13,7 +13,7 @@ from .behavior.performance import mark
 from .demo_motion import JOINTS
 
 RECORDINGS_DIR = Path(__file__).parent / "recordings"
-AI_MOTION_DIR = RECORDINGS_DIR/ "motions"
+AI_MOTION_DIR = RECORDINGS_DIR / "motions"
 MOTION_REGISTRY = RECORDINGS_DIR / "motion_registry.json"
 NUMBERED_HEADER = ["time", "joint1", "joint2", "joint3", "joint4", "joint5"]
 RECORDING_HEADER = ["timestamp", *JOINTS]
@@ -24,9 +24,19 @@ VOICE_RECORDINGS = {name: name for name in (
 VOICE_RECORDINGS["greet"] = "happy_wiggle"
 
 
+def _recording_paths(recordings_dir):
+    if recordings_dir is not None:
+        return {path.stem: path for path in recordings_dir.glob("*.csv")}
+
+    # Prefer top-level user recordings and curated motions over archived originals.
+    paths = {}
+    for folder in (RECORDINGS_DIR / "raw", AI_MOTION_DIR, RECORDINGS_DIR):
+        paths.update((path.stem, path) for path in folder.glob("*.csv"))
+    return paths
+
+
 def available_recordings(recordings_dir=None):
-    folder = RECORDINGS_DIR if recordings_dir is None else recordings_dir
-    return sorted(p.stem for p in folder.glob("*.csv"))
+    return sorted(_recording_paths(recordings_dir))
 
 
 def load_preview_motions(registry_path=None):
@@ -45,16 +55,23 @@ def load_preview_motions(registry_path=None):
             raise ValueError(f"Invalid preview duration or frame rate for {name}")
         with (path.parent / filename).open(encoding="utf-8", newline="") as source:
             reader = csv.reader(source)
-            if next(reader, None) != NUMBERED_HEADER:
+            header = next(reader, None)
+            timestamped = header == RECORDING_HEADER
+            if not timestamped and header != NUMBERED_HEADER:
                 raise ValueError(f"Invalid preview CSV header for {name}")
             frame_count = 0
+            first = previous = 0.0
             for index, row in enumerate(reader):
                 frame = [float(value) for value in row]
                 if (len(frame) != 6 or not all(math.isfinite(value) for value in frame)
-                        or not math.isclose(frame[0], index / fps, rel_tol=0, abs_tol=1e-6)):
+                        or (not timestamped and not math.isclose(frame[0], index / fps, rel_tol=0, abs_tol=1e-6))
+                        or (timestamped and index and not math.isclose(frame[0] - previous, 1 / fps, rel_tol=.02))):
                     raise ValueError(f"Invalid preview frame {index} for {name}")
+                if not index:
+                    first = frame[0]
+                previous = frame[0]
                 frame_count += 1
-            if frame_count < 2 or not math.isclose((frame_count - 1) / fps, duration, abs_tol=1e-6):
+            if frame_count < 2 or not math.isclose(previous - first, duration, abs_tol=1e-6):
                 raise ValueError(f"Preview duration does not match the CSV for {name}")
     return registry
 
@@ -86,14 +103,14 @@ def adapt_recording(profile, name, scale=0.25, fps=30, *, expected_sha256=None, 
     The requested scale is a ceiling. Further shrink it to retain 20% of the
     available positional margin and 10% of the configured speed budget.
     """
-    folder = RECORDINGS_DIR if recordings_dir is None else recordings_dir
-    if name not in available_recordings(folder):
+    path = _recording_paths(recordings_dir).get(name)
+    if path is None:
         raise ValueError(f"Unknown recording: {name}")
     if not math.isfinite(scale) or not 0 < scale <= 1:
         raise ValueError("Recording scale must be > 0 and <= 1")
     if not isinstance(fps, int) or fps <= 0:
         raise ValueError("fps must be a positive integer")
-    raw = (folder / f"{name}.csv").read_bytes()
+    raw = path.read_bytes()
     if expected_sha256 is None:
         return _adapt_csv(raw, profile, name, scale, fps)
     digest = hashlib.sha256(raw).hexdigest()

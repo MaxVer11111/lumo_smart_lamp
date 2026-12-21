@@ -5,6 +5,7 @@ import base64
 import logging
 import os
 import time
+from concurrent.futures import Future
 from contextlib import contextmanager
 from queue import Empty, Full, Queue
 from threading import Event, Thread
@@ -21,7 +22,7 @@ TRANSCRIPTION = "conversation.item.input_audio_transcription."
 
 class RealtimeASR:
     def __init__(self, url, key, *, language="en", chunk_ms=40, connect_timeout=10, final_timeout=5,
-                 early_final=False):
+                 early_final=False, release_on_finish=False):
         if not key:
             raise ValueError("Realtime ASR requires DASHSCOPE_API_KEY")
         if not 10 <= chunk_ms <= 200:
@@ -30,6 +31,8 @@ class RealtimeASR:
         self.chunk_bytes = chunk_ms * RATE * 2 // 1000
         self.connect_timeout, self.final_timeout = connect_timeout, final_timeout
         self.early_final = early_final
+        self.release_on_finish = release_on_finish
+        self._cleaning = []
 
     @classmethod
     def from_env(cls):
@@ -41,18 +44,31 @@ class RealtimeASR:
             chunk_ms=int(os.getenv("ASR_CHUNK_MS", "40")),
             connect_timeout=timeout_from_env("ASR_CONNECT_TIMEOUT", 10),
             final_timeout=timeout_from_env("ASR_FINAL_TIMEOUT", 5),
+            release_on_finish=env_flag("ASR_RELEASE_ON_SESSION_FINISHED"),
             early_final=env_flag("ASR_EARLY_FINAL_ENABLED"),
         )
 
+    def close(self):
+        for worker in self._cleaning:
+            worker.join()
+        self._cleaning.clear()
+
     @contextmanager
     def session(self, ticket, frame_ms):
+        # Voice sessions are serialized by AIRuntime. Bound outstanding close handshakes.
+        self._cleaning = [worker for worker in self._cleaning if worker.is_alive()]
+        if len(self._cleaning) >= 2:
+            self._cleaning.pop(0).join()
         capture = _Utterance(self, ticket, frame_ms)
         capture.worker.start()
         try:
             yield capture
         finally:
-            capture.cancel.set()
-            capture.worker.join()
+            if capture.finished.is_set() and self.release_on_finish and not ticket.cancel.is_set():
+                self._cleaning.append(capture.worker)
+            else:
+                capture.cancel.set()
+                capture.worker.join()
 
 
 class _Utterance:
@@ -61,6 +77,8 @@ class _Utterance:
         self.frames = Queue(maxsize=12000 // frame_ms)
         self.sealed, self.done, self.cancel = Event(), Event(), Event()
         self.final_ready = Event()
+        self.finished = Event()
+        self.ticket.trace.cleanup = Future()
         self.commit_requested = self.finish_requested = False
         self.error = self.transcript = self.early_transcript = None
         self.worker = Thread(target=self._run, name="lumo-asr")
@@ -100,6 +118,8 @@ class _Utterance:
         except Exception:
             self.error = "Realtime ASR session failed"
         finally:
+            self.ticket.trace.mark("asr_cleanup_finished")
+            self.ticket.trace.cleanup.set_result(None)
             self.done.set()
             self.final_ready.set()
 
@@ -122,9 +142,14 @@ class _Utterance:
                 if sender in done:
                     sender.result()
                     async with asyncio.timeout(provider.final_timeout):
-                        return await receiver
-                transcript = receiver.result()
-                await sender
+                        transcript = await receiver
+                else:
+                    transcript = receiver.result()
+                    await sender
+                self.finished.set()
+                if provider.release_on_finish:
+                    self.early_transcript = transcript
+                    self.final_ready.set()
                 return transcript
             finally:
                 for task in (sender, receiver):
@@ -161,6 +186,7 @@ class _Utterance:
             if kind == TRANSCRIPTION + "text":
                 if event.get("text") or event.get("stash"):
                     self.ticket.trace.mark("asr_partial")
+                    self.ticket.trace.mark_last("asr_last_partial")
                     if logger.isEnabledFor(logging.DEBUG):
                         preview = str(event.get("text", "")) + str(event.get("stash", ""))
                         logger.debug("interaction=%s partial=%r", self.ticket.id, redact_secrets(preview))

@@ -22,6 +22,7 @@ from .demo_recordings import RecordingCache
 from .demo_speech import ASRServiceError, BailianASR, record_audio
 from .intelligence.llm_client import LLMClient, LLMError
 from .intelligence.intent_router import local_decision
+from .intelligence.motor_intent import MotorSettings, motor_command
 from .lighting.controller import LightingController
 from .runtime.pipeline import SUCCESS, StreamingTurn
 from .runtime.session import Session
@@ -32,14 +33,16 @@ logger = logging.getLogger(__name__)
 class AIRuntime:
     def __init__(self, llm, registry, dispatcher, manager, *, asr=None, recorder=record_audio,
                  output=print, show_json=False, capture=None, streaming_asr=False, benchmark=None,
-                 streaming_llm=False, action_first=True, incremental_tts=True, fast_path=False,
-                 history_turns=0, reflex=False, run_async=asyncio.run):
+                 streaming_llm=False, action_first=True, incremental_tts=True, fast_path=False, motor_settings=None,
+                 history_turns=0, reflex=False, run_async=asyncio.run, local_speech=False):
         self.llm, self.registry, self.dispatcher, self.manager = llm, registry, dispatcher, manager
         self.asr, self.recorder, self.output, self.show_json = asr, recorder, output, show_json
         self.capture, self.streaming_asr, self.benchmark = capture, streaming_asr, benchmark
         self.streaming_llm, self.action_first = streaming_llm, action_first
         self.incremental_tts = incremental_tts and action_first
         self.fast_path, self.reflex = fast_path, reflex
+        self.motor_settings = motor_settings if fast_path else None
+        self.local_speech = local_speech
         self.run_async = run_async
         self.session = Session(manager, preempt=streaming_llm, history_turns=history_turns)
 
@@ -108,7 +111,9 @@ class AIRuntime:
                 return self._failure(ticket, "ASR", type(exc).__name__)
             if not isinstance(text, str) or not text.strip():
                 return self._failure(ticket, "ASR", "Empty transcription")
-            if logger.isEnabledFor(logging.DEBUG):
+            if self.reflex:
+                self.output(f"ASR: {redact_secrets(text)!r}")
+            elif logger.isEnabledFor(logging.DEBUG):
                 logger.debug("interaction=%s transcript=%r", ticket.id, redact_secrets(text))
             return self._decide(ticket, text, started)
 
@@ -116,10 +121,41 @@ class AIRuntime:
         if not self.manager.accepts(ticket):
             return self._failure(ticket, "LLM", "Interaction cancelled or expired")
         self.session.state(ticket, "THINKING")
-        local = local_decision(text, self.registry.motions, enabled=self.fast_path)
+        local = local_decision(text, self.registry.motions, enabled=self.fast_path, confirm=self.local_speech)
+        if local is None and self.motor_settings:
+            ticket.trace.mark("motor_parse_started")
+            command = motor_command(text, self.motor_settings)
+            if command is not None:
+                ticket.trace.mark("motor_parsed")
+                ticket.trace.increment("local_intent_hit")
+                ticket.trace.mark("local_intent")
+                ticket.trace.mark("action_decision_received")
+                result = self.dispatcher.dispatch_motor(ticket, command)
+                logger.info("interaction=%s route=motor operation=%s joint=%s delta=%g dispatch=%s",
+                            ticket.id, command.operation, command.joint, command.delta, result.status)
+                return self._finish_turn(ticket, result, started)
+        ticket.trace.increment("local_intent_hit", int(local is not None))
         if local is not None:
             ticket.trace.mark("local_intent")
             return self._dispatch(ticket, text, local, started)
+        logger.info("interaction=%s route=llm motor_fast_path=%s", ticket.id,
+                    "miss" if self.motor_settings else "off")
+        tts = self.dispatcher.tts
+        if not isinstance(tts, RealtimeTTS):
+            return self._cloud_decision(ticket, text, started)
+        tts.prepare(ticket)
+        result = None
+        try:
+            result = self._cloud_decision(ticket, text, started)
+            return result
+        finally:
+            # Audio is the last job in both ordinary and incremental dispatch.
+            if result and result.jobs and ticket.trace.has("tts_submitted"):
+                result.jobs[-1].add_done_callback(lambda _: tts.discard(ticket.id))
+            else:
+                tts.discard(ticket.id)
+
+    def _cloud_decision(self, ticket, text, started):
         self._feedback(ticket, "THINKING")
         llm_started = time.monotonic()
         try:
@@ -228,6 +264,7 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
         parser.error("--vad and --streaming-asr require ai mode")
     robot = manager = llm = asr = tts = capture = benchmark = None
     code = 0
+    stage = "configuration"
     try:
         voice = args.mode == "ai"
         provider = os.getenv("ASR_PROVIDER", "bailian_http").strip().lower()
@@ -241,6 +278,9 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
         action_first = streaming_llm and _option(args.action_first, "LLM_ACTION_FIRST_ENABLED", True)
         incremental_tts = action_first and _option(args.incremental_tts, "TTS_INCREMENTAL_ENABLED", True)
         fast_path = _option(args.fast_path, "LLM_FAST_PATH_ENABLED")
+        motor_settings = None
+        if fast_path and _option(args.motor_fast_path, "MOTOR_FAST_PATH_ENABLED"):
+            motor_settings = MotorSettings.from_env(hardware=args.enable_motion)
         reflex = _option(args.reflex, "LLM_REFLEX_ENABLED")
         history_turns = int(os.getenv("LLM_HISTORY_TURNS", "0"))
         if not 0 <= history_turns <= 20:
@@ -279,25 +319,33 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
         simulated = not args.enable_motion
         lighting_enabled = env_flag("LIGHTING_ENABLED")
         lighting = LightingController() if simulated else None
-        if lighting_enabled and args.mode == "ai" and not args.dry_run:
-            lighting = _initialize_lighting(lighting_factory, fallback=lighting)
+        if lighting_enabled and args.mode in ("ai", "chat") and not args.dry_run:
+            lighting = _initialize_lighting(lighting_factory or _default_lighting_factory,
+                                            fallback=lighting)
         profile = MotionProfile.load(args.profile) if args.enable_motion else None
         if profile and profile.data["lamp_id"] != args.id:
             raise ValueError("Motion profile belongs to a different lamp")
         registry = CapabilityRegistry(simulated=simulated, motion=args.enable_motion, profile=profile,
                                       scale=args.scale, lighting=lighting, tts_mode=tts.mode if tts else None,
-                                      recording_cache=recording_cache)
+                                      recording_cache=recording_cache,
+                                      expressions_enabled=env_flag("EXPRESSION_PRESETS_ENABLED"))
         motion = MockMotion()
         if args.enable_motion:
+            stage = "follower startup"
             input("Support the lamp and clear its travel area. Press Enter to arm verified motion: ")
             robot = connect_robot(args.id, args.port, profile, hold_on_error=True)
             motion = RecordedMotion(DemoPlayer(robot, profile, recording_cache=recording_cache), args.scale)
         else:
             print("Motion is simulated. Lighting is simulated unless a verified backend is initialized.")
+        logger.info("motor_fast_path=%s motion=%s asr_language=%s",
+                    "on" if motor_settings else "off", "simulated" if simulated else "hardware",
+                    (asr.language or "auto") if streaming_asr and voice else "n/a")
+        stage = "behavior scheduler startup"
         manager = BehaviorManager(motion, lighting, tts)
         dispatcher = CommandDispatcher(registry, manager, motion, lighting, tts)
         with asyncio.Runner() as runner, ExitStack() as transport:
             if streaming_llm:
+                stage = "LLM streaming startup"
                 connection = llm.streaming_session()
                 runner.run(connection.__aenter__())
                 transport.callback(lambda: runner.run(connection.__aexit__(None, None, None)))
@@ -305,7 +353,10 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
                 llm, registry, dispatcher, manager, asr=asr, show_json=args.mode == "chat",
                 capture=capture, streaming_asr=streaming_asr, benchmark=benchmark, streaming_llm=streaming_llm,
                 action_first=action_first, incremental_tts=incremental_tts, fast_path=fast_path,
-                history_turns=history_turns, reflex=reflex, run_async=runner.run)
+                motor_settings=motor_settings,
+                history_turns=history_turns, reflex=reflex, run_async=runner.run,
+                local_speech=env_flag("LOCAL_INTENT_SPEECH_ENABLED"))
+            stage = "interaction"
             _input_loop(args, runtime, manager)
     except (KeyboardInterrupt, EOFError):
         if manager:
@@ -313,9 +364,12 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
         print("Stopped. Pending behaviors have been cancelled.")
         code = 130
     except Exception as exc:
-        # I/O exceptions and SDK errors can contain device or endpoint details.
-        detail = redact_secrets(str(exc)) if isinstance(exc, ValueError) else type(exc).__name__
-        logger.error("AI startup or runtime error: %s", detail)
+        detail = type(exc).__name__
+        if isinstance(exc, ValueError) or stage == "follower startup":
+            message = redact_secrets(str(exc)).strip()
+            if message:
+                detail = f"{detail}: {message}"
+        logger.error("AI error during %s (%s)", stage, detail)
         code = 1
     finally:
         if manager:
@@ -325,7 +379,7 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
                 manager.close()
             finally:
                 signal.signal(signal.SIGINT, previous)
-        for resource in (capture, tts, getattr(asr, "client", None), getattr(llm, "client", None)):
+        for resource in (capture, tts, asr, getattr(asr, "client", None), getattr(llm, "client", None)):
             close = getattr(resource, "close", None)
             if close:
                 try:
@@ -349,10 +403,13 @@ def run_cli(args, parser, connect_robot, *, lighting_factory=None):
     return code
 
 
+def _default_lighting_factory():
+    from .lighting.ws2812 import controller_from_env
+
+    return controller_from_env()
+
+
 def _initialize_lighting(factory, *, fallback):
-    if factory is None:
-        logger.warning("No verified LED backend is installed")
-        return fallback
     try:
         controller = factory()
         if controller is None or controller.simulated:

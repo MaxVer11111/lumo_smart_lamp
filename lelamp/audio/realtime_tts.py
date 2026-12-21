@@ -5,8 +5,11 @@ import base64
 import logging
 import os
 import time
+from contextlib import AsyncExitStack, asynccontextmanager
 from queue import Empty, Full, Queue
-from threading import Event
+from threading import Event, Thread
+
+from ..ai_config import env_flag
 
 from .realtime import (RealtimeCancelled, RealtimeError, cancellable, connection, endpoint, receive,
                        send, timeout_from_env, wait_for_event)
@@ -64,7 +67,7 @@ class RealtimeTTS:
     mode = "speaker"
 
     def __init__(self, url, key, voice, device, *, initial_ms=100, max_ms=2000,
-                 connect_timeout=10, timeout=30, reuse=False):
+                 connect_timeout=10, timeout=30, reuse=False, preconnect=False, preconnect_ms=3000):
         if not key or not voice:
             raise ValueError("Set TTS_STREAMING_VOICE and TTS_API_KEY or DASHSCOPE_API_KEY")
         if not BLOCK_MS <= initial_ms <= max_ms <= 10000:
@@ -74,6 +77,24 @@ class RealtimeTTS:
         self.initial_blocks = min(self.capacity, (initial_ms + BLOCK_MS - 1) // BLOCK_MS)
         self.connect_timeout, self.timeout, self.reuse = connect_timeout, timeout, reuse
         self._stream = self._playback = None
+        if not 0 < preconnect_ms <= 120000:
+            raise ValueError("TTS_PRECONNECT_TIMEOUT_MS must be between 1 and 120000")
+        self.preconnect_timeout = preconnect_ms / 1000
+        self._pending = {}
+        self._cleanup = set()
+        self._loop = None
+        if preconnect:
+            self._loop = asyncio.new_event_loop()
+            self._thread = Thread(target=self._run_loop, name="lumo-tts")
+            self._thread.start()
+
+    def _run_loop(self):
+        # Bound select() even on hosts that filter socketpair wakeups.
+        def tick():
+            self._loop.call_later(.05, tick)
+
+        tick()
+        self._loop.run_forever()
 
     @classmethod
     def from_env(cls, *, reuse=False):
@@ -92,7 +113,78 @@ class RealtimeTTS:
             connect_timeout=timeout_from_env("TTS_CONNECT_TIMEOUT", 10),
             timeout=timeout_from_env("TTS_STREAMING_TIMEOUT", 30),
             reuse=reuse,
+            preconnect=env_flag("TTS_PRECONNECT_ENABLED"),
+            preconnect_ms=int(os.getenv("TTS_PRECONNECT_TIMEOUT_MS", "3000")),
         )
+
+    def prepare(self, ticket):
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(self._prepare, ticket.id, ticket.trace)
+
+    def _prepare(self, key, trace):
+        if key not in self._pending:
+            self._pending[key] = asyncio.create_task(self._warm(trace))
+
+    async def _warm(self, trace):
+        try:
+            async with asyncio.timeout(self.preconnect_timeout):
+                async with AsyncExitStack() as stack:
+                    ws = await stack.enter_async_context(self._session(trace))
+                    return stack.pop_all(), ws
+        except (TimeoutError, OSError, RealtimeError):
+            trace.increment("tts_preconnect_failed")
+            return None
+
+    def discard(self, key):
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(self._schedule_discard, key)
+
+    def _schedule_discard(self, key):
+        task = asyncio.create_task(self._discard(key))
+        self._cleanup.add(task)
+        task.add_done_callback(self._cleanup.discard)
+
+    async def _discard(self, key):
+        task = self._pending.pop(key, None)
+        if task is not None:
+            task.cancel()
+            result, = await asyncio.gather(task, return_exceptions=True)
+            if isinstance(result, tuple):
+                await result[0].aclose()
+
+    @asynccontextmanager
+    async def _session(self, trace):
+        if trace:
+            trace.mark_last("tts_connect_started")
+        async with connection(self.url, self.key, self.connect_timeout) as ws:
+            if trace:
+                trace.mark_last("tts_connected")
+            async with asyncio.timeout(self.timeout):
+                await send(ws, "session.update", session={
+                    "voice": self.voice, "mode": "commit", "response_format": "pcm",
+                    "sample_rate": SAMPLE_RATE})
+                await wait_for_event(ws, "session.updated")
+            if trace:
+                trace.mark_last("tts_session_updated")
+            yield ws
+
+    @asynccontextmanager
+    async def _acquire(self, key, trace):
+        # Only the audio lane may consume a prepared connection. No replay after commit.
+        task = self._pending.get(key)
+        if task is not None:
+            prepared = await task
+            self._pending.pop(key, None)
+            if prepared:
+                stack, ws = prepared
+                async with stack:
+                    if getattr(ws, "close_code", None) is None:
+                        if trace:
+                            trace.increment("tts_preconnect_hit")
+                        yield ws
+                        return
+        async with self._session(trace) as ws:
+            yield ws
 
     def speak(self, text, cancel, interaction_id):
         async def segment():
@@ -110,7 +202,11 @@ class RealtimeTTS:
         self._playback = playback
         completed = False
         try:
-            asyncio.run(cancellable(self._stream_speech(segments, playback, trace), cancel.is_set))
+            operation = cancellable(self._stream_speech(segments, playback, trace, interaction_id), cancel.is_set)
+            if self._loop is None:
+                asyncio.run(operation)
+            else:
+                asyncio.run_coroutine_threadsafe(operation, self._loop).result()
             completed = True
             return True
         except RealtimeCancelled:
@@ -128,7 +224,7 @@ class RealtimeTTS:
             finally:
                 try:
                     if not completed or not self.reuse:
-                        self.close()
+                        self._close_device()
                 finally:
                     self._playback = None
                     if trace and playback.first_output is not None:
@@ -156,7 +252,7 @@ class RealtimeTTS:
     def _finished(self):
         self._playback.drained.set()
 
-    async def _stream_speech(self, segments, playback, trace):
+    async def _stream_speech(self, segments, playback, trace, interaction_id):
         started = False
 
         def start_if_ready(force=False):
@@ -178,19 +274,14 @@ class RealtimeTTS:
                         start_if_ready()
                         return
 
-        # A lane is reserved as soon as its first segment arrives. Open the
-        # WebSocket after dequeuing it so an aborted empty turn does no I/O.
+        # Wait for approved speech before submitting any text.
         first = await anext(segments, None)
         if first is None:
             return
         if trace:
             trace.mark("tts_requested")
-        async with connection(self.url, self.key, self.connect_timeout) as ws:
-            async with asyncio.timeout(self.timeout):
-                await send(ws, "session.update", session={
-                    "voice": self.voice, "mode": "commit", "response_format": "pcm",
-                    "sample_rate": SAMPLE_RATE})
-                await wait_for_event(ws, "session.updated")
+            trace.mark("tts_text_ready")
+        async with self._acquire(interaction_id, trace) as ws:
             text = first
             while text is not None:
                 await self._synthesize(ws, text, enqueue, trace)
@@ -217,6 +308,8 @@ class RealtimeTTS:
         async with asyncio.timeout(self.timeout):
             await send(ws, "input_text_buffer.append", text=text)
             await send(ws, "input_text_buffer.commit")
+            if trace:
+                trace.mark("tts_text_committed")
         tail = b""
         pcm_received = False
         while True:
@@ -250,7 +343,26 @@ class RealtimeTTS:
             elif kind == "session.finished":
                 raise RealtimeError("DashScope ended before completing speech synthesis")
 
+    async def _shutdown(self):
+        for key in list(self._pending):
+            await self._discard(key)
+        # Drain outstanding cleanup callbacks for already dropped jobs.
+        if self._cleanup:
+            await asyncio.gather(*self._cleanup, return_exceptions=True)
+
     def close(self):
+        if self._loop is not None:
+            loop = self._loop
+            try:
+                asyncio.run_coroutine_threadsafe(self._shutdown(), loop).result()
+            finally:
+                loop.call_soon_threadsafe(loop.stop)
+                self._thread.join()
+                loop.close()
+                self._loop = None
+        self._close_device()
+
+    def _close_device(self):
         stream, self._stream = self._stream, None
         if stream is not None:
             stream.close()

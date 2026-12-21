@@ -18,12 +18,15 @@ def connect_robot(lamp_id, port, profile=None, *, hold_on_error=False):
     from .follower import LeLampFollower, LeLampFollowerConfig
     robot = LeLampFollower(LeLampFollowerConfig(id=lamp_id, port=port))
     if not robot.calibration:
-        raise RuntimeError("No follower calibration; run lelamp.calibrate --follower-only first")
+        raise RuntimeError(
+            f"No follower calibration loaded from {robot.calibration_fpath}. "
+            "Set HF_LEROBOT_CALIBRATION to the existing calibration root or calibrate a new lamp first."
+        )
     try:
         # Bus-only connection does not configure or enable motors.
         robot.bus.connect()
         if not robot.is_calibrated:
-            raise RuntimeError("Motor calibration does not match the follower calibration file")
+            raise RuntimeError(f"Motor calibration does not match {robot.calibration_fpath}")
         if profile:
             if lamp_id != profile.data["lamp_id"] or calibration_digest(robot.calibration) != profile.data["calibration_sha256"]:
                 raise ValueError("Motion profile does not match this lamp and calibration")
@@ -102,7 +105,8 @@ def parser():
         ("action-first", "Dispatch the decision before the LLM completes the reply"),
         ("incremental-tts", "Start synthesis after the first complete speech event"),
         ("fast-path", "Route exact local light and motion commands without the LLM"),
-        ("reflex", "Show local listening and thinking feedback in the terminal"),
+        ("motor-fast-path", "Enable local relative servo adjustments with --fast-path"),
+        ("reflex", "Show listening, final ASR text and thinking feedback in the terminal"),
         ("streaming-tts", "Play Qwen TTS PCM as it arrives"),
         ("reuse-audio", "Reuse stopped input and streaming output device handles"),
         ("motion-cache", "Cache validated recording data for authorized physical motion"),
@@ -131,7 +135,7 @@ def main(argv=None):
     if (args.enable_motion or args.debug_ai or args.benchmark
             or any(option is not None for option in (args.vad, args.streaming_asr, args.streaming_tts,
                                                     args.reuse_audio, args.motion_cache, args.streaming_llm,
-                                                    args.action_first, args.incremental_tts, args.fast_path,
+                                                    args.action_first, args.incremental_tts, args.fast_path, args.motor_fast_path,
                                                     args.reflex))):
         p.error("AI pipeline options require chat or ai mode")
     args.source = args.source or ("recording" if args.mode in ("voice", "commands") else "generated")
